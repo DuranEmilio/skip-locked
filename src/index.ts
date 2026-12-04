@@ -1,0 +1,406 @@
+import type { SQL } from "bun";
+
+export type JobOptions = {
+  /** How many times a job may start before it is marked `failed`. Default 5. */
+  maxAttempts?: number;
+  /**
+   * Milliseconds to wait before the next attempt, given the attempt that just failed (1 for
+   * the first). Default: 15 s, 1 min, 4 min, 16 min… capped at 1 h, with ±25% jitter.
+   */
+  backoff?: (attempt: number) => number;
+};
+
+export type EnqueueOptions = {
+  /** A transaction from `sql.begin()`. The job exists only if that transaction commits. */
+  tx?: SQL;
+  /** Don't start before this moment. Default: as soon as a worker is free. */
+  runAt?: Date;
+};
+
+/** What a handler knows about the run it is part of. */
+export type Job = {
+  id: string;
+  name: string;
+  /** 1 on the first run. */
+  attempt: number;
+  maxAttempts: number;
+  /** Aborted when this worker no longer owns the job: it lost the lease, or `stop()` timed out. */
+  signal: AbortSignal;
+};
+
+export type WorkerOptions = {
+  /** Jobs this worker runs at the same time. Default 10. */
+  concurrency?: number;
+  /**
+   * Milliseconds a job stays reserved without being renewed. The worker renews every third
+   * of it, so this is how long a job waits after its worker dies. Default 30 000.
+   */
+  lease?: number;
+  /** Milliseconds between checks for jobs no notification announced. Default 1000. */
+  pollInterval?: number;
+  /** Called with every handler failure (with its job) and every internal error. Default `console.error`. */
+  onError?: (error: unknown, job?: Job) => void;
+};
+
+export type Worker = {
+  /**
+   * Stops taking jobs and waits for the running ones. After `timeout` ms (default 30 000)
+   * it aborts their signals and hands them back to the queue.
+   */
+  stop(options?: { timeout?: number }): Promise<void>;
+};
+
+type Definition = {
+  handler: (payload: any, job: Job) => unknown;
+  maxAttempts: number;
+  backoff: (attempt: number) => number;
+};
+
+// Applied in order by migrate(), each one once. A released migration is never edited:
+// changes go in a new one.
+const MIGRATIONS = [
+  `create table $schema.jobs (
+     id bigint generated always as identity primary key,
+     name text not null,
+     payload jsonb not null,
+     state text not null default 'pending' check (state in ('pending', 'running', 'failed')),
+     run_at timestamptz not null default now(),
+     attempts int not null default 0,
+     max_attempts int not null,
+     locked_until timestamptz,
+     last_error text,
+     created_at timestamptz not null default now()
+   );
+   create index jobs_pending on $schema.jobs (run_at, id) where state = 'pending';
+   create index jobs_running on $schema.jobs (locked_until) where state = 'running';`,
+];
+
+const defaultBackoff = (attempt: number) =>
+  Math.min(3_600_000, 15_000 * 4 ** (attempt - 1)) * (0.75 + Math.random() / 2);
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * A job queue stored in PostgreSQL. Every comparison of time uses the database clock, so
+ * workers on machines with different clocks agree on when a job is due and when a lease
+ * has expired.
+ */
+export class Queue {
+  readonly #sql: SQL;
+  readonly #schema: string;
+  readonly #jobs: SQL.Query<unknown>; // the quoted name of the jobs table, to put in queries
+  readonly #definitions = new Map<string, Definition>();
+
+  /** `schema` holds the queue's tables and names its notification channel. */
+  constructor(sql: SQL, { schema = "skip_locked" }: { schema?: string } = {}) {
+    // The name goes into DDL as text, so only a plain identifier is accepted
+    if (!/^[a-z_][a-z0-9_]{0,62}$/.test(schema)) {
+      throw new Error(
+        `skip-locked: invalid schema name ${JSON.stringify(schema)}`,
+      );
+    }
+    this.#sql = sql;
+    this.#schema = schema;
+    this.#jobs = sql(`${schema}.jobs`);
+  }
+
+  /** Creates or updates the queue's tables. Safe to call on every start, from every instance at once. */
+  async migrate(): Promise<void> {
+    const schema = `"${this.#schema}"`;
+    await this.#sql.begin(async (tx) => {
+      // One instance migrates at a time; the others wait here and then find nothing to do
+      await tx`select pg_advisory_xact_lock(hashtext(${`skip-locked:${this.#schema}`}))`;
+      await tx.unsafe(`create schema if not exists ${schema}`);
+      await tx.unsafe(
+        `create table if not exists ${schema}.migrations (
+           version int primary key,
+           applied_at timestamptz not null default now()
+         )`,
+      );
+      const [row] = await tx.unsafe(
+        `select coalesce(max(version), 0) as version from ${schema}.migrations`,
+      );
+      for (
+        let version: number = row.version;
+        version < MIGRATIONS.length;
+        version++
+      ) {
+        await tx.unsafe(MIGRATIONS[version]!.replaceAll("$schema", schema));
+        await tx.unsafe(
+          `insert into ${schema}.migrations (version) values (${version + 1})`,
+        );
+      }
+    });
+  }
+
+  /**
+   * Registers a kind of job. A process that only enqueues defines it too, and never calls
+   * `work()`. Jobs whose name no running worker has defined stay pending.
+   */
+  define<T = unknown>(
+    name: string,
+    handler: (payload: T, job: Job) => unknown,
+    options: JobOptions = {},
+  ) {
+    if (this.#definitions.has(name)) {
+      throw new Error(`skip-locked: job "${name}" is already defined`);
+    }
+    const maxAttempts = options.maxAttempts ?? 5;
+    this.#definitions.set(name, {
+      handler,
+      maxAttempts,
+      backoff: options.backoff ?? defaultBackoff,
+    });
+
+    return {
+      name,
+      /** Adds a job and resolves with its id. */
+      enqueue: async (
+        payload: T,
+        { tx = this.#sql, runAt }: EnqueueOptions = {},
+      ) => {
+        // The notification is part of the same statement, so PostgreSQL delivers it when
+        // the job becomes visible: at commit, and never after a rollback.
+        const [row] = await tx`
+          with job as (
+            insert into ${this.#jobs} (name, payload, max_attempts, run_at)
+            values (${name}, ${tx.json(payload ?? null)}, ${maxAttempts}, coalesce(${runAt ?? null}, now()))
+            returning id, run_at
+          )
+          select id, case when run_at <= now() then pg_notify(${this.#schema}, ${name}) end
+          from job`;
+        return String(row.id);
+      },
+    };
+  }
+
+  /** Starts running the jobs defined so far, and those defined later. */
+  work({
+    concurrency = 10,
+    lease = 30_000,
+    pollInterval = 1000,
+    onError = console.error,
+  }: WorkerOptions = {}): Worker {
+    const sql = this.#sql;
+    const jobs = this.#jobs;
+    const definitions = this.#definitions;
+    // What this worker holds: job id → the attempt it is running. `attempts` only ever
+    // grows, so (id, attempt) names one reservation, and every write below checks it. A
+    // worker that lost its job and comes back late changes nothing.
+    const running = new Map<
+      string,
+      { attempt: number; abort: AbortController }
+    >();
+    let stopping = false;
+
+    // The loop sleeps in idle() until the poll interval passes or someone pokes it:
+    // a notification, a finished job, a rescue, stop().
+    let poked = false;
+    let wake: (() => void) | undefined;
+    const poke = () => {
+      poked = true;
+      wake?.();
+    };
+    const idle = async (ms: number) => {
+      if (!poked) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+      poked = false;
+      wake = undefined;
+    };
+
+    /** The reservations this worker holds, as rows to join with: all of them, or the ones given. */
+    const mine = (ids = [...running.keys()]) =>
+      sql`unnest(${ids}::bigint[], ${ids.map((id) => running.get(id)!.attempt)}::int[]) as mine (id, attempts)`;
+
+    // Jobs whose handler finished and whose row is still to be deleted. The loop deletes
+    // them in the same statement that claims the next ones.
+    const finished: string[] = [];
+    let deadline = Infinity; // set by stop(): when to give up on the jobs still running
+
+    const run = async (row: {
+      id: unknown;
+      name: string;
+      payload: unknown;
+      attempts: number;
+      max_attempts: number;
+    }) => {
+      const id = String(row.id);
+      const { handler, backoff } = definitions.get(row.name)!;
+      const abort = new AbortController();
+      running.set(id, { attempt: row.attempts, abort });
+      const job: Job = {
+        id,
+        name: row.name,
+        attempt: row.attempts,
+        maxAttempts: row.max_attempts,
+        signal: abort.signal,
+      };
+
+      let failure: { error: unknown } | undefined;
+      try {
+        await handler(row.payload, job);
+      } catch (error) {
+        failure = { error };
+      }
+
+      if (!failure) {
+        finished.push(id);
+        poke();
+        return;
+      }
+
+      try {
+        onError(failure.error, job);
+        const { error } = failure;
+        const final = row.attempts >= row.max_attempts;
+        const delay = final
+          ? 0
+          : Math.max(0, Math.round(backoff(row.attempts))) || 0;
+        await sql`
+          update ${jobs} set
+            state = ${final ? "failed" : "pending"},
+            run_at = now() + ${delay} * interval '1 millisecond',
+            locked_until = null,
+            last_error = ${error instanceof Error ? (error.stack ?? error.message) : String(error)}
+          where id = ${id} and state = 'running' and attempts = ${row.attempts}`;
+      } catch (error) {
+        // Same as a result that could not be saved: the lease expires and the job runs again
+        onError(error, job);
+      } finally {
+        running.delete(id);
+        poke();
+      }
+    };
+
+    // Each turn is one statement: it deletes the jobs that finished since the last turn and
+    // claims as many as there are free slots. Whatever finishes while it is on its way
+    // waits for the next turn, so a busy worker pays one round trip and one commit for
+    // many jobs, and an idle one still acts at once.
+    // After stop() it claims nothing and ends when no job is left running, or at the deadline.
+    const loop = (async () => {
+      while (!(stopping && (running.size === 0 || Date.now() >= deadline))) {
+        const done = finished.splice(0);
+        const free = stopping ? 0 : concurrency - running.size + done.length;
+        if (done.length > 0 || free > 0) {
+          try {
+            // SKIP LOCKED: workers claiming at the same moment take different rows instead
+            // of waiting for each other.
+            const rows = await sql`
+              with done as (
+                delete from ${jobs} j using ${mine(done)}
+                where j.id = mine.id and j.attempts = mine.attempts and j.state = 'running'
+              ),
+              next as materialized (
+                select id from ${jobs}
+                where state = 'pending' and run_at <= now() and name = any(${[...definitions.keys()]})
+                order by run_at, id
+                limit ${free}
+                for update skip locked
+              )
+              update ${jobs} j set
+                state = 'running',
+                attempts = attempts + 1,
+                locked_until = now() + ${lease} * interval '1 millisecond'
+              from next where j.id = next.id
+              returning j.id, j.name, j.payload, j.attempts, j.max_attempts`;
+            for (const id of done) running.delete(id);
+            for (const row of rows) run(row);
+          } catch (error) {
+            // Nothing was saved. The finished jobs are still reserved here, so they go in
+            // the next try. If this worker dies first their leases expire and they run
+            // again: this is why delivery is at-least-once.
+            finished.unshift(...done);
+            onError(error);
+            await sleep(pollInterval);
+            continue;
+          }
+        }
+        if (stopping && running.size === 0) break; // the last job was just saved
+        await idle(
+          stopping ? Math.max(0, deadline - Date.now()) : pollInterval,
+        );
+      }
+    })();
+
+    let beating = false;
+    const beat = setInterval(async () => {
+      if (beating) return;
+      beating = true;
+      try {
+        // Renew the leases of the jobs still running here
+        if (running.size > 0) {
+          const held = [...running.keys()];
+          const renewed = await sql`
+            update ${jobs} j set locked_until = now() + ${lease} * interval '1 millisecond'
+            from ${mine()}
+            where j.id = mine.id and j.attempts = mine.attempts and j.state = 'running'
+            returning j.id`;
+          const kept = new Set(
+            renewed.map((row: { id: unknown }) => String(row.id)),
+          );
+          for (const id of held) {
+            if (!kept.has(id))
+              running
+                .get(id)
+                ?.abort.abort(new Error("skip-locked: lease lost"));
+          }
+        }
+        // Rescue the jobs of workers that died: back to the queue, or failed when there
+        // are no attempts left, so a job that kills its worker cannot loop forever.
+        const rescued = await sql`
+          update ${jobs} set
+            state = case when attempts >= max_attempts then 'failed' else 'pending' end,
+            locked_until = null,
+            last_error = 'lease expired: the worker running attempt ' || attempts || ' stopped renewing it'
+          where state = 'running' and locked_until < now()
+          returning id`;
+        if (rescued.length > 0) poke();
+      } catch (error) {
+        onError(error);
+      } finally {
+        beating = false;
+      }
+    }, lease / 3);
+
+    // Without LISTEN (a pooler in transaction mode, for example) polling still finds every job
+    let subscription: SQL.ListenSubscription | undefined;
+    const listening = sql
+      .listen(this.#schema, (name) => definitions.has(name) && poke(), poke)
+      .then((result) => void (subscription = result), onError);
+
+    let stopped: Promise<void> | undefined;
+    return {
+      stop: ({ timeout = 30_000 } = {}) =>
+        (stopped ??= (async () => {
+          deadline = Date.now() + timeout;
+          stopping = true;
+          poke();
+          await loop; // leases keep being renewed while the running jobs finish
+          await listening;
+          await subscription?.unlisten();
+          clearInterval(beat);
+
+          if (running.size > 0) {
+            for (const { abort } of running.values()) {
+              abort.abort(new Error("skip-locked: worker stopped"));
+            }
+            // Hand them back now instead of making them wait for the lease to expire
+            await sql`
+              update ${jobs} j set state = 'pending', locked_until = null
+              from ${mine()}
+              where j.id = mine.id and j.attempts = mine.attempts and j.state = 'running'`.catch(
+              onError,
+            );
+          }
+        })()),
+    };
+  }
+}

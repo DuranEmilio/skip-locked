@@ -1,0 +1,454 @@
+// One test per promise the README makes. They need a real PostgreSQL: `bun run db`.
+import { SQL } from "bun";
+import { afterAll, afterEach, expect, test } from "bun:test";
+import { type Job, Queue, type WorkerOptions } from "../src/index.ts";
+
+const url =
+  process.env.DATABASE_URL ?? "postgres://postgres@127.0.0.1:54329/postgres";
+const sql = new SQL(url, { max: 10 });
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function until<T>(what: string, check: () => T | Promise<T>, ms = 4000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await sleep(15);
+  }
+}
+
+/** A promise and the function that resolves it, to hold a handler until the test says so. */
+function gate() {
+  let open!: () => void;
+  const closed = new Promise<void>((resolve) => (open = resolve));
+  return { closed, open };
+}
+
+// Every test gets a schema of its own, so they cannot see each other's jobs
+let schemas = 0;
+const cleanup: (() => Promise<unknown>)[] = [];
+
+async function setup() {
+  const schema = `test_${process.pid}_${++schemas}`;
+  const queue = new Queue(sql, { schema });
+  await queue.migrate();
+  cleanup.push(() => sql.unsafe(`drop schema "${schema}" cascade`));
+  const jobs = sql(`${schema}.jobs`);
+  return {
+    schema,
+    queue,
+    jobs,
+    /** Another process's view of the same queue: its own definitions and connections. */
+    another() {
+      const pool = new SQL(url, { max: 4 });
+      cleanup.push(() => pool.close());
+      return new Queue(pool, { schema });
+    },
+    work(target: Queue = queue, options: WorkerOptions = {}) {
+      const worker = target.work({
+        pollInterval: 50,
+        onError: () => {},
+        ...options,
+      });
+      cleanup.unshift(() => worker.stop({ timeout: 0 })); // workers stop before anything is dropped
+      return worker;
+    },
+    // A plain array: the client's result is an Array subclass, which toMatchObject() refuses
+    rows: async () => [...(await sql`select * from ${jobs} order by id`)],
+  };
+}
+
+afterEach(async () => {
+  for (const undo of cleanup.splice(0)) await undo();
+});
+afterAll(() => sql.close());
+
+test("runs a job with its payload and removes it", async () => {
+  const { queue, work, rows } = await setup();
+  const seen: unknown[] = [];
+  const job = queue.define("echo", (payload) => void seen.push(payload));
+  work();
+
+  const payloads = [
+    { to: "a@example.com", tags: ["x"] },
+    "text",
+    42,
+    null,
+    [1, 2],
+  ];
+  for (const payload of payloads) await job.enqueue(payload);
+
+  await until("all jobs", () => seen.length === payloads.length);
+  expect(seen).toEqual(expect.arrayContaining(payloads));
+  await until("empty table", async () => (await rows()).length === 0);
+});
+
+test("a job enqueued in a transaction exists only if the transaction commits", async () => {
+  const { queue, work, rows } = await setup();
+  const seen: string[] = [];
+  const job = queue.define<string>("tx", (payload) => void seen.push(payload));
+  work();
+
+  const rolledBack = sql.begin(async (tx) => {
+    await job.enqueue("rolled back", { tx });
+    throw new Error("the business logic failed");
+  });
+  await expect(rolledBack).rejects.toThrow("the business logic failed");
+  await sleep(300);
+  expect(seen).toEqual([]);
+  expect(await rows()).toEqual([]);
+
+  let seenBeforeCommit = -1;
+  await sql.begin(async (tx) => {
+    await job.enqueue("committed", { tx });
+    await sleep(300);
+    seenBeforeCommit = seen.length;
+  });
+  await until("the committed job", () => seen.length === 1);
+  expect(seenBeforeCommit).toBe(0);
+  expect(seen).toEqual(["committed"]);
+});
+
+test("several workers share the jobs and each job runs once", async () => {
+  const { another, work, rows } = await setup();
+  const total = 600;
+  const runs = new Map<number, number>();
+  const byWorker = [0, 0, 0];
+  const queues = byWorker.map((_, worker) => {
+    const queue = another();
+    const job = queue.define<number>("count", async (n) => {
+      runs.set(n, (runs.get(n) ?? 0) + 1);
+      byWorker[worker]!++;
+      await sleep(1);
+    });
+    return { queue, job };
+  });
+  for (const { queue } of queues) work(queue, { concurrency: 5 });
+
+  const { job } = queues[0]!;
+  await Promise.all(Array.from({ length: total }, (_, n) => job.enqueue(n)));
+
+  await until(
+    "every job",
+    async () => runs.size === total && (await rows()).length === 0,
+    20_000,
+  );
+  expect([...runs.values()].filter((count) => count !== 1)).toEqual([]);
+  expect(byWorker.filter((count) => count > 0).length).toBeGreaterThan(1);
+}, 30_000);
+
+test("a failing job is retried after its backoff until it succeeds", async () => {
+  const { queue, work, rows } = await setup();
+  const attempts: number[] = [];
+  const startedAt: number[] = [];
+  const backedOff: number[] = [];
+  const job = queue.define(
+    "flaky",
+    (_payload, { attempt }) => {
+      attempts.push(attempt);
+      startedAt.push(performance.now());
+      if (attempt < 3) throw new Error(`attempt ${attempt} failed`);
+    },
+    { backoff: (attempt) => (backedOff.push(attempt), 250) },
+  );
+  work();
+  await job.enqueue(null);
+
+  await until("three attempts and an empty table", async () => {
+    return attempts.length === 3 && (await rows()).length === 0;
+  });
+  expect(attempts).toEqual([1, 2, 3]);
+  expect(backedOff).toEqual([1, 2]);
+  expect(startedAt[1]! - startedAt[0]!).toBeGreaterThanOrEqual(240);
+  expect(startedAt[2]! - startedAt[1]!).toBeGreaterThanOrEqual(240);
+});
+
+test("a job that keeps failing ends as failed, with its last error", async () => {
+  const { queue, jobs, work, rows } = await setup();
+  let calls = 0;
+  const job = queue.define(
+    "doomed",
+    () => {
+      throw new Error(`nope ${++calls}`);
+    },
+    { maxAttempts: 3, backoff: () => 10 },
+  );
+  const reported: [unknown, Job | undefined][] = [];
+  work(queue, { onError: (error, failed) => reported.push([error, failed]) });
+  await job.enqueue({ important: true });
+
+  const [row] = await until("the failed state", async () => {
+    const all = await rows();
+    return all[0]?.state === "failed" ? all : undefined;
+  });
+  expect(row).toMatchObject({
+    attempts: 3,
+    locked_until: null,
+    payload: { important: true },
+  });
+  expect(row.last_error).toContain("nope 3");
+  expect(reported.map(([, failed]) => failed?.attempt)).toEqual([1, 2, 3]);
+
+  await sleep(300);
+  expect(calls).toBe(3); // a failed job is never picked up again
+
+  // The README's way to retry failed jobs by hand: each one gets one more attempt
+  await sql`update ${jobs} set state = 'pending', run_at = now() where state = 'failed'`;
+  await until("the extra attempt to fail", async () => {
+    const [retried] = await rows();
+    return retried?.attempts === 4 && retried.state === "failed";
+  });
+  expect(calls).toBe(4);
+});
+
+test("a delayed job does not start before its time", async () => {
+  const { queue, work } = await setup();
+  let startedAt: Date | undefined;
+  const job = queue.define("later", async () => {
+    [{ now: startedAt }] = await sql`select now()`;
+  });
+  work();
+  // The database clock decides, so the test reads the time from it too
+  const [{ run_at }] =
+    await sql`select now() + interval '500 milliseconds' as run_at`;
+  await job.enqueue(null, { runAt: run_at });
+
+  await sleep(250);
+  expect(startedAt).toBeUndefined();
+  await until("the delayed job", () => startedAt);
+  expect(startedAt!.getTime()).toBeGreaterThanOrEqual(run_at.getTime());
+});
+
+test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
+  const { another, work, rows } = await setup();
+  let runs = 0;
+  const [first, second] = [another(), another()].map((queue) => ({
+    queue,
+    job: queue.define("slow", async () => {
+      runs++;
+      await sleep(1200);
+    }),
+  }));
+  work(first!.queue, { lease: 300 });
+  work(second!.queue, { lease: 300 });
+  await first!.job.enqueue(null);
+
+  await until(
+    "the slow job",
+    async () => runs > 0 && (await rows()).length === 0,
+    6000,
+  );
+  expect(runs).toBe(1);
+}, 10_000);
+
+/** Starts a worker in another process and kills it once it has started the job. */
+async function crashMidJob(schema: string) {
+  const worker = Bun.spawn(["bun", `${import.meta.dir}/crashing-worker.ts`], {
+    env: { ...process.env, DATABASE_URL: url, SCHEMA: schema },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  let output = "";
+  for await (const chunk of worker.stdout) {
+    output += new TextDecoder().decode(chunk);
+    if (output.includes("started")) break;
+  }
+  expect(output).toContain("started");
+  worker.kill("SIGKILL");
+  await worker.exited;
+}
+
+test("a job whose worker is killed runs again on another worker", async () => {
+  const { schema, queue, work, rows } = await setup();
+  const attempts: number[] = [];
+  const job = queue.define(
+    "crash",
+    (_payload, { attempt }) => void attempts.push(attempt),
+  );
+  await job.enqueue(null);
+  await crashMidJob(schema);
+  expect(await rows()).toMatchObject([{ state: "running", attempts: 1 }]);
+
+  work(queue, { lease: 400 });
+  await until(
+    "the second attempt",
+    async () => attempts.length > 0 && (await rows()).length === 0,
+  );
+  expect(attempts).toEqual([2]);
+}, 15_000);
+
+test("a job that kills its worker on its last attempt ends as failed", async () => {
+  const { schema, queue, work, rows } = await setup();
+  let calls = 0;
+  const job = queue.define("crash", () => void calls++, { maxAttempts: 1 });
+  await job.enqueue(null);
+  await crashMidJob(schema);
+
+  work(queue, { lease: 400 });
+  const [row] = await until("the failed state", async () => {
+    const all = await rows();
+    return all[0]?.state === "failed" ? all : undefined;
+  });
+  expect(row).toMatchObject({ attempts: 1, locked_until: null });
+  expect(row.last_error).toContain("lease expired");
+  expect(calls).toBe(0);
+}, 15_000);
+
+test("a worker that lost its lease is told so and cannot overwrite the job", async () => {
+  const { another, jobs, work, rows } = await setup();
+  const stale = {
+    queue: another(),
+    hold: gate(),
+    signal: undefined as AbortSignal | undefined,
+  };
+  const fresh = { queue: another(), hold: gate(), started: false };
+  const staleJob = stale.queue.define(
+    "contested",
+    async (_payload, { signal }) => {
+      stale.signal = signal;
+      await stale.hold.closed;
+    },
+  );
+  fresh.queue.define("contested", async () => {
+    fresh.started = true;
+    await fresh.hold.closed;
+  });
+
+  work(stale.queue, { lease: 300, concurrency: 1 });
+  await staleJob.enqueue(null);
+  await until("the first attempt", () => stale.signal);
+
+  // What a rescue does when a worker stops renewing: the job goes back to the queue
+  await sql`update ${jobs} set state = 'pending', locked_until = null`;
+  work(fresh.queue, { lease: 300 });
+  await until("the second attempt", () => fresh.started);
+  await until("the abort signal", () => stale.signal!.aborted);
+
+  // The first worker finishes late. Its "done" must not remove the job the second one holds
+  stale.hold.open();
+  await sleep(300);
+  expect(await rows()).toMatchObject([{ state: "running", attempts: 2 }]);
+
+  fresh.hold.open();
+  await until("the job to be removed", async () => (await rows()).length === 0);
+});
+
+test("stop() waits for the running job and leaves the rest pending", async () => {
+  const { queue, work, rows } = await setup();
+  const hold = gate();
+  const started: number[] = [];
+  const job = queue.define<number>("slow", async (n) => {
+    started.push(n);
+    await hold.closed;
+  });
+  const worker = work(queue, { concurrency: 1 });
+  await job.enqueue(1);
+  await job.enqueue(2);
+  await until("the first job", () => started.length === 1);
+
+  let stopped = false;
+  const stopping = worker.stop().then(() => (stopped = true));
+  await sleep(200);
+  expect(stopped).toBe(false);
+
+  hold.open();
+  await stopping;
+  expect(started).toEqual([1]);
+  expect(await rows()).toMatchObject([
+    { payload: 2, state: "pending", attempts: 0 },
+  ]);
+});
+
+test("stop() past its timeout aborts the job and hands it back", async () => {
+  const { queue, work, rows } = await setup();
+  let signal: AbortSignal | undefined;
+  const job = queue.define("stuck", (_payload, context) => {
+    signal = context.signal;
+    return new Promise(() => {});
+  });
+  const worker = work();
+  await job.enqueue(null);
+  await until("the job to start", () => signal);
+
+  await worker.stop({ timeout: 100 });
+  expect(signal!.aborted).toBe(true);
+  expect(await rows()).toMatchObject([
+    { state: "pending", attempts: 1, locked_until: null },
+  ]);
+});
+
+test("a notification wakes the worker without waiting for the poll", async () => {
+  const { schema, queue, work } = await setup();
+  let ran = false;
+  const job = queue.define("urgent", () => void (ran = true));
+  work(queue, { pollInterval: 60_000 });
+  await until("the worker to listen", async () => {
+    const listening =
+      await sql`select 1 from pg_stat_activity where query ilike ${`listen%${schema}%`}`;
+    return listening.length > 0;
+  });
+  await sleep(100); // lets the worker's first claim, which finds nothing, finish
+
+  await job.enqueue(null);
+  await until("the job", () => ran, 1500);
+});
+
+test("polling finds a job that no notification announced", async () => {
+  const { queue, jobs, work } = await setup();
+  let ran = false;
+  queue.define("quiet", () => void (ran = true));
+  work(queue, { pollInterval: 50 });
+  await sleep(200);
+
+  await sql`insert into ${jobs} (name, payload, max_attempts) values ('quiet', 'null', 1)`;
+  await until("the job", () => ran);
+});
+
+test("a worker keeps going after the database drops all its connections", async () => {
+  const { schema, work } = await setup();
+  const pool = new SQL(url, {
+    max: 4,
+    connection: { application_name: schema },
+  });
+  cleanup.push(() => pool.close());
+  const queue = new Queue(pool, { schema });
+  const seen: number[] = [];
+  const job = queue.define<number>("resilient", (n) => void seen.push(n));
+  work(queue, { pollInterval: 60_000 }); // so only a notification can deliver the second job
+  await job.enqueue(1);
+  await until("the first job", () => seen.includes(1));
+
+  const dropped = await sql`
+    select pg_terminate_backend(pid) from pg_stat_activity where application_name = ${schema}`;
+  expect(dropped.length).toBeGreaterThan(1); // the pool's connections and the one that listens
+
+  // The same pool enqueues, so the first tries may land on a dead connection
+  await until("an enqueue to go through", () =>
+    job.enqueue(2).then(
+      () => true,
+      () => false,
+    ),
+  );
+  await until("the second job", () => seen.includes(2), 10_000);
+}, 15_000);
+
+test("migrate() can run from many instances at once, and again later", async () => {
+  const { schema, another } = await setup();
+  await Promise.all(Array.from({ length: 5 }, () => another().migrate()));
+  await another().migrate();
+  const versions = await sql.unsafe(
+    `select version from "${schema}".migrations`,
+  );
+  expect(versions).toEqual([{ version: 1 }]);
+});
+
+test("rejects a schema name that is not a plain identifier", () => {
+  expect(
+    () => new Queue(sql, { schema: 'x"; drop schema public cascade; --' }),
+  ).toThrow("invalid schema name");
+  expect(() => new Queue(sql, { schema: "Jobs" })).toThrow(
+    "invalid schema name",
+  );
+});
