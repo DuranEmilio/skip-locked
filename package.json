@@ -4,6 +4,7 @@
   "description": "A job queue for Bun that lives in your PostgreSQL database. Zero dependencies.",
   "author": "Emilio Duran",
   "license": "MIT",
+  "repository": "github:DuranEmilio/skip-locked",
   "keywords": [
     "bun",
     "postgres",

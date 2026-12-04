@@ -1,9 +1,15 @@
 # skip-locked
 
+[![CI](https://github.com/DuranEmilio/skip-locked/actions/workflows/ci.yml/badge.svg)](https://github.com/DuranEmilio/skip-locked/actions/workflows/ci.yml)
+
 A job queue for [Bun](https://bun.com) that lives in your PostgreSQL database. No Redis and no
 dependencies: it uses the PostgreSQL client built into Bun.
 
 > **Status: v0.1, not on npm yet.** Tested with Bun 1.4.4 and PostgreSQL 18.
+
+```sh
+bun add github:DuranEmilio/skip-locked
+```
 
 ```ts
 import { SQL } from "bun";
