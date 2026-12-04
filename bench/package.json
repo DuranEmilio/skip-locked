@@ -1,0 +1,13 @@
+{
+  "name": "skip-locked-bench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "redis": "docker run -d --rm --name skip-locked-redis -p 127.0.0.1:63790:6379 redis:8-alpine && docker run -d --rm --name skip-locked-redis-aof -p 127.0.0.1:63791:6379 redis:8-alpine redis-server --appendonly yes --appendfsync always",
+    "bench": "bun run.ts"
+  },
+  "dependencies": {
+    "bullmq": "6.7.12",
+    "ioredis": "^5"
+  }
+}
