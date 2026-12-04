@@ -1,0 +1,146 @@
+// Checks the tests: breaks one guarantee at a time in a copy of the library and
+// expects test/queue.test.ts to fail. Needs the same PostgreSQL as the tests.
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const project = join(import.meta.dir, "..");
+const copy = mkdtempSync(join(tmpdir(), "skip-locked-mutate-"));
+for (const item of ["src", "test", "package.json", "tsconfig.json"]) {
+  cpSync(join(project, item), join(copy, item), { recursive: true });
+}
+
+const original = await Bun.file(join(project, "src/index.ts")).text();
+const reservation =
+  "where j.id = mine.id and j.attempts = mine.attempts and j.state = 'running'";
+// Replaces the nth place where `find` appears
+const nth = (text: string, find: string, n: number, to: string) => {
+  let at = -1;
+  for (let i = 0; i < n; i++) at = text.indexOf(find, at + 1);
+  return at < 0 ? text : text.slice(0, at) + to + text.slice(at + find.length);
+};
+
+// ponytail: the mutations find their place by exact text, so a change in
+// src/index.ts can leave one without a target. It is reported and fails the run.
+const mutations: [name: string, mutate: (source: string) => string][] = [
+  [
+    "enqueue ignores the caller's transaction",
+    (s) =>
+      s.replace("const [row] = await tx`", "const [row] = await this.#sql`"),
+  ],
+  [
+    "no notification on enqueue",
+    (s) =>
+      s.replace(
+        "case when run_at <= now() then pg_notify(${this.#schema}, ${name}) end",
+        "null",
+      ),
+  ],
+  ["claim without row locks", (s) => s.replace("for update skip locked", "")],
+  [
+    "finished job deleted without checking the reservation",
+    (s) => nth(s, reservation, 1, "where j.id = mine.id"),
+  ],
+  [
+    "finished jobs are never deleted",
+    (s) => nth(s, reservation, 1, "where false"),
+  ],
+  [
+    "a failing job never becomes failed",
+    (s) =>
+      s.replace(
+        "const final = row.attempts >= row.max_attempts;",
+        "const final = false;",
+      ),
+  ],
+  [
+    "no backoff",
+    (s) =>
+      s.replace("Math.max(0, Math.round(backoff(row.attempts))) || 0", "0"),
+  ],
+  [
+    "leases are never renewed",
+    (s) =>
+      s.replace(
+        "if (running.size > 0) {\n          const held",
+        "if (false) {\n          const held",
+      ),
+  ],
+  [
+    "expired leases are never rescued",
+    (s) =>
+      s.replace(
+        "where state = 'running' and locked_until < now()",
+        "where state = 'running' and locked_until < now() and false",
+      ),
+  ],
+  [
+    "a rescued job always goes back to the queue",
+    (s) =>
+      s.replace(
+        "state = case when attempts >= max_attempts then 'failed' else 'pending' end,",
+        "state = 'pending',",
+      ),
+  ],
+  [
+    "stop() does not hand back the jobs it gave up on",
+    (s) => nth(s, reservation, 3, "where false"),
+  ],
+  [
+    "stop() does not wait for running jobs",
+    (s) =>
+      s.replace(
+        "while (!(stopping && (running.size === 0 || Date.now() >= deadline))) {",
+        "while (!stopping) {",
+      ),
+  ],
+  [
+    "stop() keeps claiming jobs",
+    (s) =>
+      s.replace(
+        "const free = stopping ? 0 : concurrency",
+        "const free = concurrency",
+      ),
+  ],
+  [
+    "delayed jobs start at once",
+    (s) =>
+      s.replace(
+        "where state = 'pending' and run_at <= now() and name",
+        "where state = 'pending' and name",
+      ),
+  ],
+  [
+    "claims more jobs than free slots",
+    (s) => s.replace("limit ${free}", "limit ${free + 5}"),
+  ],
+];
+
+let caught = 0;
+for (const [name, mutate] of mutations) {
+  const mutated = mutate(original);
+  if (mutated === original) {
+    console.log(
+      `not found  ${name}: the text to replace is not in src/index.ts`,
+    );
+    continue;
+  }
+  await Bun.write(join(copy, "src/index.ts"), mutated);
+  const run = Bun.spawnSync(["bun", "test", "test/queue.test.ts"], {
+    cwd: copy,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const output = run.stdout.toString() + run.stderr.toString();
+  const failed = [...output.matchAll(/^\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/gm)];
+  if (failed.length > 0) caught++;
+  console.log(`${failed.length > 0 ? "caught   " : "SURVIVED "}  ${name}`);
+  for (const [, test] of failed) console.log(`             ↳ ${test}`);
+  // No failed test and no passed one: the tests did not run at all
+  if (failed.length === 0 && !/\d+ pass/.test(output))
+    console.log(output.slice(-600));
+}
+rmSync(copy, { recursive: true, force: true });
+
+console.log(`\n${caught} of ${mutations.length} broken guarantees caught`);
+if (caught < mutations.length) process.exitCode = 1;
