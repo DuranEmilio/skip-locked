@@ -6,8 +6,6 @@
       "name": "skip-locked",
       "devDependencies": {
         "@types/bun": "latest",
-      },
-      "peerDependencies": {
         "typescript": "^7",
       },
     },
