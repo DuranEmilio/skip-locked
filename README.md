@@ -5,10 +5,10 @@
 A job queue for [Bun](https://bun.com) that lives in your PostgreSQL database. No Redis and no
 dependencies: it uses the PostgreSQL client built into Bun.
 
-> **Status: v0.1, not on npm yet.** Tested with Bun 1.4.4 and PostgreSQL 18.
+> **Status: v0.1.** Tested with Bun 1.4.4 and PostgreSQL 18.
 
 ```sh
-bun add github:DuranEmilio/skip-locked
+bun add skip-locked
 ```
 
 ```ts
@@ -236,7 +236,7 @@ schema.
 
 - **v0.2**: deduplication keys, priorities, recurring jobs, enqueueing many jobs in one
   statement, retention of finished jobs, `stats()`.
-- **v1.0**: design notes, an example app, npm.
+- **v1.0**: design notes, an example app.
 
 ## License
 
