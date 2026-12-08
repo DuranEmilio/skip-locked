@@ -6,35 +6,36 @@ different kinds of database.
 
 ## Results
 
-3 December 2026. Median of 3 rounds.
+7 December 2026, version 0.2. Median of 3 rounds.
 
 |                                                  | Enqueue (jobs/s) | Process (jobs/s) | Wait p50 (ms) | Wait p99 (ms) |
 | ------------------------------------------------ | ---------------: | ---------------: | ------------: | ------------: |
-| skip-locked · PostgreSQL, default                |            5,730 |           14,496 |           1.4 |           7.2 |
-| skip-locked · PostgreSQL, synchronous_commit off |           17,547 |           14,688 |           1.4 |           4.6 |
-| BullMQ · Redis, default                          |           44,327 |           31,848 |           1.1 |           4.4 |
-| BullMQ · Redis, appendfsync always               |           20,674 |           14,185 |           1.6 |           9.5 |
+| skip-locked · PostgreSQL, default                |            5,411 |           31,621 |           1.3 |           9.5 |
+| skip-locked · PostgreSQL, synchronous_commit off |           12,806 |           44,217 |           1.1 |           6.0 |
+| BullMQ · Redis, default                          |           35,773 |           30,461 |           1.3 |           8.2 |
+| BullMQ · Redis, appendfsync always               |           13,941 |           10,836 |           2.1 |          75.9 |
 
 Every round:
 
 | Round | Configuration                       | Enqueue | Process | p50 |   p99 |
 | ----: | ----------------------------------- | ------: | ------: | --: | ----: |
-|     1 | skip-locked, default                |   5,520 |  14,283 | 1.4 |   7.3 |
-|     1 | skip-locked, synchronous_commit off |  17,015 |  14,688 | 1.4 |   4.7 |
-|     1 | BullMQ, default                     |  43,267 |  30,324 | 1.1 |   4.4 |
-|     1 | BullMQ, appendfsync always          |  20,158 |  14,625 | 1.5 |   6.0 |
-|     2 | skip-locked, default                |   5,730 |  14,496 | 1.4 |   7.2 |
-|     2 | skip-locked, synchronous_commit off |  17,547 |  13,812 | 1.4 |   4.6 |
-|     2 | BullMQ, default                     |  48,754 |  33,320 | 1.1 |   6.1 |
-|     2 | BullMQ, appendfsync always          |  20,674 |  14,185 | 1.6 | 223.1 |
-|     3 | skip-locked, default                |   6,457 |  15,151 | 1.4 |   4.6 |
-|     3 | skip-locked, synchronous_commit off |  18,450 |  24,774 | 1.1 |   3.2 |
-|     3 | BullMQ, default                     |  44,327 |  31,848 | 1.1 |   3.2 |
-|     3 | BullMQ, appendfsync always          |  23,137 |  13,866 | 1.6 |   9.5 |
+|     1 | skip-locked, default                |   4,606 |  31,621 | 1.4 |  22.2 |
+|     1 | skip-locked, synchronous_commit off |  12,806 |  30,212 | 1.1 |  13.3 |
+|     1 | BullMQ, default                     |  35,773 |  23,608 | 1.3 |   8.2 |
+|     1 | BullMQ, appendfsync always          |  13,941 |   9,180 | 1.9 |  23.7 |
+|     2 | skip-locked, default                |   5,411 |  28,643 | 1.3 |   8.6 |
+|     2 | skip-locked, synchronous_commit off |  15,435 |  48,983 | 1.1 |   6.0 |
+|     2 | BullMQ, default                     |  29,274 |  32,135 | 1.3 |   7.4 |
+|     2 | BullMQ, appendfsync always          |  15,136 |  11,412 | 2.1 |  75.9 |
+|     3 | skip-locked, default                |   5,502 |  32,965 | 1.3 |   9.5 |
+|     3 | skip-locked, synchronous_commit off |  11,333 |  44,217 | 1.1 |   5.7 |
+|     3 | BullMQ, default                     |  44,259 |  30,461 | 1.2 |  10.0 |
+|     3 | BullMQ, appendfsync always          |  11,474 |  10,836 | 3.0 | 121.9 |
 
-Rounds differ. One skip-locked round processed 24,774 jobs/s where the other two did about
-14,000, and one BullMQ round had a p99 of 223 ms where the others had under 10. Read the
-table as "about 14,000", not "14,496".
+Rounds differ. BullMQ with its defaults enqueued between 29,274 and 44,259 jobs/s,
+skip-locked without `synchronous_commit` processed between 30,212 and 48,983, and the p99 of
+BullMQ with `appendfsync always` went from 24 ms to 122 ms. Read the table as "about
+30,000", not "31,621".
 
 ## What is measured
 
@@ -51,7 +52,7 @@ and has three phases:
 
 The four configurations run one after another inside each round, so a slow moment of the
 machine does not fall on only one of them. Finished jobs are removed in both libraries
-(`removeOnComplete` in BullMQ; skip-locked always does).
+(`removeOnComplete` in BullMQ; the default in skip-locked).
 
 ## The two pairs to compare
 
@@ -69,21 +70,33 @@ Comparing PostgreSQL's defaults with Redis's defaults compares two different pro
 
 ## What the numbers say
 
-- With Redis's defaults BullMQ runs jobs about 2× faster and enqueues them about 8× faster
-  than skip-locked on PostgreSQL's defaults.
-- With every job on disk first, both run jobs at the same rate, and BullMQ enqueues about
-  3.5× faster.
+- With Redis's defaults BullMQ enqueues about 7× faster than skip-locked on PostgreSQL's
+  defaults, and both run jobs at the same rate.
+- With every job on disk first, skip-locked runs jobs about 3× faster and BullMQ enqueues
+  about 2.5× faster. A skip-locked worker records the jobs it finished and claims the next
+  ones in one statement, so many jobs share one write to disk.
 - The wait is the same: about 1 ms. `LISTEN`/`NOTIFY` wakes a worker as fast as Redis does.
-- Enqueueing in skip-locked costs a commit per job: turning off `synchronous_commit`
-  triples it and does not change the processing rate. An app that enqueues inside a
-  transaction it was already making adds an insert to that transaction, not a commit.
+- Enqueueing in skip-locked costs a commit per job: turning off `synchronous_commit` more
+  than doubles it. An app that enqueues inside a transaction it was already making adds an
+  insert to that transaction, not a commit.
 
 ## What the benchmark changed
 
 The first run measured 5,810 jobs/s in the process phase. The worker deleted each finished job
 with a statement of its own, and claimed new ones with another. The loop now sends one
-statement that deletes what finished and claims the next jobs, and the same phase measures
-14,496 jobs/s on the same machine on the same day.
+statement that deletes what finished and claims the next jobs, and the same phase measured
+14,496 jobs/s on the same machine on the same day. That is the figure of version 0.1.
+
+One of the three rounds of that run measured 24,774. Looking for the reason led to the query
+plan. Each round starts with a new table, and a new table has no statistics. Without them
+PostgreSQL planned every claim as "read all the jobs that are due, sort them, keep the first
+50": 20,000 index entries read to claim 50 jobs. A table that fills and empties has poor
+statistics often, so this was not only a problem of the benchmark.
+
+The claim now runs in a function that forbids sorting. PostgreSQL has to walk the index in
+order whatever its statistics say, and it reads about 100 entries per claim. The phase
+measures 31,621 jobs/s. BullMQ, whose code did not change, measured 31,848 then and 30,461
+now.
 
 ## Limits
 

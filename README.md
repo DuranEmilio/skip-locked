@@ -5,7 +5,7 @@
 A job queue for [Bun](https://bun.com) that lives in your PostgreSQL database. No Redis and no
 dependencies: it uses the PostgreSQL client built into Bun.
 
-> **Status: v0.1.** Tested with Bun 1.4.4 and PostgreSQL 18.
+> **Status: v0.2.** Tested with Bun 1.4.4 and PostgreSQL 18.
 
 ```sh
 bun add skip-locked
@@ -56,7 +56,7 @@ four is killed and replaced every 150 to 400 ms. Every committed job must run an
 rolled-back job may.
 A typical run kills about 45 workers, loses no job, and runs between 2 and 20 jobs twice.
 
-The tests are checked too: [`test/mutate.ts`](test/mutate.ts) breaks the library in 15 ways,
+The tests are checked too: [`test/mutate.ts`](test/mutate.ts) breaks the library in 28 ways,
 one at a time (no row locks, no lease renewal, no check of the reservation...), and expects a
 test to fail each time.
 
@@ -69,6 +69,10 @@ test to fail each time.
 4. **Crash recovery.** If a worker dies, its jobs go back to the queue once their lease
    expires (30 seconds by default).
 5. **Graceful shutdown.** `stop()` takes no more jobs and waits for the running ones.
+6. **One job per key.** With a `key`, at most one job of its kind is waiting or running,
+   even when many processes enqueue it at the same moment.
+7. **One run per interval.** A recurring job is enqueued once per interval, however many
+   workers are running.
 
 ## What it does not guarantee
 
@@ -76,7 +80,10 @@ test to fail each time.
   before recording it, or when it stops renewing its lease and another worker takes over.
   Write handlers that are safe to repeat. `job.id` is the same on every attempt, so it works
   as an idempotency key.
-- **Order.** Jobs start roughly oldest first. With several workers or retries, not strictly.
+- **Order.** Jobs start by priority and then oldest first, but only roughly: with several
+  workers or retries, not strictly.
+- **Every run of a recurring job.** Intervals that pass while no worker is running are
+  skipped, not caught up.
 - **A time limit for handlers.** A handler that never returns keeps its slot. The lease
   proves that the worker process is alive, not that the job is making progress.
 
@@ -96,25 +103,53 @@ that want no dependencies, and it is small enough to read: one file.
 Creates or updates the tables. Call it on every start: instances that start at the same time
 wait for each other.
 
-### `queue.define(name, handler, { maxAttempts, backoff })`
+### `queue.define(name, handler, { maxAttempts, backoff, priority, every })`
 
-Registers a kind of job and returns an object with `enqueue`. The handler receives the payload
-and a `job` with `id`, `name`, `attempt`, `maxAttempts` and `signal`.
+Registers a kind of job and returns an object with `enqueue` and `enqueueMany`. The handler
+receives the payload and a `job` with `id`, `name`, `attempt`, `maxAttempts` and `signal`.
 
 - `maxAttempts`: times a job may start before it is marked `failed`. Default 5.
 - `backoff(attempt)`: milliseconds to wait after a failed attempt. Default: 15 s, 1 min,
   4 min, 16 min, up to 1 h, with ±25% jitter.
+- `priority`: the priority of the jobs enqueued without one. Default 0.
+- `every`: milliseconds. Makes the job [recurring](#recurring-jobs).
 
 A process that only enqueues defines the job too and never calls `work()`.
 
-### `job.enqueue(payload, { tx, runAt })`
+### `job.enqueue(payload, { tx, runAt, priority, key })`
 
 Adds a job and resolves with its id. The payload is anything JSON can hold.
 
 - `tx`: a transaction from `sql.begin()`.
 - `runAt`: a `Date`. The job does not start before it.
+- `priority`: an integer. Among the jobs that are due, the highest starts first, and the
+  oldest among equals.
+- `key`: a string, for work that should not pile up. At most one job of this kind with this
+  key is waiting or running. While there is one, enqueueing again adds nothing and resolves
+  with the id of that job, which is not changed. The key is free again when the job finishes
+  or ends as `failed`.
 
-### `queue.work({ concurrency, lease, pollInterval, onError })`
+```ts
+// Many changes to the same account: one sync waiting, not one per change
+await syncAccount.enqueue({ accountId }, { key: accountId });
+```
+
+The job that holds the key may already be running, and may have read your data before the
+latest change. If that matters, have the handler check for newer data before it ends.
+
+### `job.enqueueMany(payloads, { tx, runAt, priority })`
+
+Adds one job per payload in a single statement and resolves with their ids, in the same
+order. The options apply to all of them. There is no `key`.
+
+```ts
+await sendWelcome.enqueueMany(
+  users.map(({ email }) => ({ email })),
+  { tx },
+);
+```
+
+### `queue.work({ concurrency, lease, pollInterval, keepCompleted, keepFailed, onError })`
 
 Starts running jobs and returns a worker.
 
@@ -122,17 +157,57 @@ Starts running jobs and returns a worker.
 - `lease`: milliseconds a job stays reserved without being renewed. Default 30 000.
 - `pollInterval`: milliseconds between checks for jobs that no notification announced
   (delayed jobs, retries). Default 1000.
+- `keepCompleted`: milliseconds a finished job stays in the table, in the `completed` state.
+  Default 0: it is deleted the moment it finishes. `Infinity` keeps it forever.
+- `keepFailed`: milliseconds a `failed` job stays in the table. Default `Infinity`.
 - `onError(error, job?)`: called for every handler failure and every internal error. Default
   `console.error`.
+
+Every worker deletes the kept jobs that are older than its own two values, so give all your
+workers the same ones.
 
 ### `worker.stop({ timeout })`
 
 Waits for the running jobs. After `timeout` ms (default 30 000) it aborts their `signal` and
 hands them back to the queue.
 
+### `queue.stats()`
+
+Resolves with the number of jobs of each kind, by state:
+
+```ts
+await queue.stats();
+// [{ name: "send-welcome", pending: 12, scheduled: 3, running: 10, completed: 0, failed: 1, wait: 840 }]
+```
+
+- `pending`: due, and waiting for a worker to be free.
+- `scheduled`: not due yet. Delayed jobs, and failed attempts waiting for the next one.
+- `completed`: finished and kept, see `keepCompleted`.
+- `wait`: milliseconds the longest-waiting pending job has been due, or `null` when none is
+  pending. It grows when the workers cannot keep up.
+
+A kind with no job in the table is not in the list. The query reads the whole table.
+
+### Recurring jobs
+
+```ts
+queue.define("send-digest", () => sendDigest(), { every: 60 * 60 * 1000 });
+```
+
+The workers enqueue the job themselves, once per interval however many of them are running.
+The handler receives `null` as its payload.
+
+- Intervals follow the clock, not the moment a worker started: every hour means at :00,
+  every 24 hours means at 00:00 UTC.
+- A run starts within `pollInterval` of its time, and is retried like any other job.
+- A run does not wait for the previous one: if a run takes longer than the interval, two of
+  them overlap.
+- Intervals that pass while no worker is running are skipped.
+- `every` is 1000 or more.
+
 ### Failed jobs
 
-They stay in the table with their error:
+They stay in the table with their error, forever unless the workers set `keepFailed`:
 
 ```sql
 select id, name, payload, attempts, last_error from skip_locked.jobs where state = 'failed';
@@ -141,15 +216,24 @@ select id, name, payload, attempts, last_error from skip_locked.jobs where state
 update skip_locked.jobs set state = 'pending', run_at = now() where state = 'failed';
 ```
 
-Never lower `attempts`: the library uses it to tell reservations apart.
+Never lower `attempts`: the library uses it to tell reservations apart. If a failed job has
+a `key` that a newer job now holds, the update fails with a unique violation: delete the
+failed job instead.
+
+### Upgrading
+
+`migrate()` brings the tables of an earlier version up to date and keeps the jobs in them.
+Processes still on v0.1 work against the upgraded tables, so v0.2 can be deployed one process
+at a time.
 
 ## How it works
 
 **One table.** A job is a row that is `pending`, `running` or `failed`. A finished job is
-deleted, so the table holds only work that is still to be done.
+deleted unless the worker is told to keep it, so by default the table holds only work that is
+still to be done.
 
 **One statement per turn.** A worker's loop sends a single statement that deletes the jobs it
-has finished and claims the next ones:
+has finished (or marks them `completed`) and claims the next ones:
 
 ```sql
 with done as (
@@ -157,11 +241,7 @@ with done as (
   where j.id = mine.id and j.attempts = mine.attempts and j.state = 'running'
 ),
 next as materialized (
-  select id from skip_locked.jobs
-  where state = 'pending' and run_at <= now() and name = any($3)
-  order by run_at, id
-  limit $4 -- free slots
-  for update skip locked
+  select id from skip_locked.due($3, $4) as id -- the kinds of job, the free slots
 )
 update skip_locked.jobs j
 set state = 'running', attempts = attempts + 1, locked_until = now() + $5
@@ -169,11 +249,32 @@ from next where j.id = next.id
 returning j.*;
 ```
 
+Jobs that finish while the statement is on its way go in the next one. An idle worker acts
+at once, and a busy one pays one round trip and one commit for many jobs.
+
+`due` is the function that picks the jobs and locks them:
+
+```sql
+create function skip_locked.due(names text[], slots int) returns setof bigint
+language sql rows 10 set enable_sort = off as $$
+  select id from skip_locked.jobs
+  where state = 'pending' and run_at <= now() and name = any(names)
+  order by priority desc, run_at, id
+  limit slots
+  for update skip locked
+$$;
+```
+
 `for update skip locked` is what lets many workers claim at the same moment: each one skips
 the rows another is taking instead of waiting for them.
 
-Jobs that finish while the statement is on its way go in the next one. An idle worker acts
-at once, and a busy one pays one round trip and one commit for many jobs.
+**A claim that does not depend on statistics.** The jobs to claim are the first entries of
+an index, already in order. PostgreSQL does not always read them that way. When it believes
+that few rows match, it reads every job that is due and sorts them, and it believes so when
+the table's statistics are missing or out of date, which is usual in a table that fills and
+empties. `due` is a function so that it can turn sorting off for that one query: the planner
+has to walk the index and stop at the limit. With 20,000 jobs waiting in a new table, a
+claim of 50 went from reading 20,000 index entries to reading about 100.
 
 **Leases, not open transactions.** The reservation is a timestamp in the row
 (`locked_until`), not a lock held by an open transaction. Transactions stay short, a running
@@ -192,8 +293,20 @@ delivers it at commit and drops it on rollback, so workers wake up exactly when 
 visible. Polling covers everything a notification cannot: delayed jobs, retries, and
 notifications missed while reconnecting.
 
+**Keys are a unique index.** `key` is a column with a unique index over the jobs that are
+waiting or running. The insert that finds the key taken adds nothing, and the statement
+returns the job already there. No lock is held, and two processes that enqueue the same key
+at the same moment cannot both add a job.
+
+**A recurring job is a row that only moves forward.** Time is cut into intervals counted
+from 1970, the same for every worker. A second table holds, for each recurring job, the last
+interval whose job was enqueued. Twice per interval each worker asks for the next one: the
+first to ask moves the row forward and enqueues the job in the same statement, and the
+others find the row already moved.
+
 **One clock.** Every comparison of time uses the database's `now()`. Workers on machines with
-different clocks agree on when a job is due and when a lease has expired.
+different clocks agree on when a job is due, when a lease has expired and when an interval
+begins.
 
 ## Performance
 
@@ -202,16 +315,17 @@ the limits of these numbers are in [`bench/`](bench/README.md).
 
 |                                                  | Enqueue (jobs/s) | Process (jobs/s) | Wait p50 (ms) | Wait p99 (ms) |
 | ------------------------------------------------ | ---------------: | ---------------: | ------------: | ------------: |
-| skip-locked · PostgreSQL, default                |            5,730 |           14,496 |           1.4 |           7.2 |
-| skip-locked · PostgreSQL, synchronous_commit off |           17,547 |           14,688 |           1.4 |           4.6 |
-| BullMQ · Redis, default                          |           44,327 |           31,848 |           1.1 |           4.4 |
-| BullMQ · Redis, appendfsync always               |           20,674 |           14,185 |           1.6 |           9.5 |
+| skip-locked · PostgreSQL, default                |            5,411 |           31,621 |           1.3 |           9.5 |
+| skip-locked · PostgreSQL, synchronous_commit off |           12,806 |           44,217 |           1.1 |           6.0 |
+| BullMQ · Redis, default                          |           35,773 |           30,461 |           1.3 |           8.2 |
+| BullMQ · Redis, appendfsync always               |           13,941 |           10,836 |           2.1 |          75.9 |
 
-- **Redis is faster with its defaults**: about 2× at running jobs and 8× at enqueueing them.
-  With those defaults Redis does not write each job to disk before answering, and PostgreSQL
-  does.
-- **When both write every job to disk first** (rows 1 and 4), running jobs costs the same and
-  enqueueing is about 3.5× slower.
+- **Against Redis with its defaults**, running jobs costs the same and enqueueing them is
+  about 7× slower. With those defaults Redis does not write each job to disk before
+  answering, and PostgreSQL does.
+- **When both write every job to disk first** (rows 1 and 4), skip-locked runs jobs about 3×
+  faster and enqueues them about 2.5× slower. A worker records the jobs it finished and
+  claims the next ones in one statement, so many jobs share one write to disk.
 - **A job starts just as soon**: an idle worker has it about 1 ms after the call to
   `enqueue()`.
 - **The cost of enqueueing is the commit.** Alone, each job is a transaction. Inside a
@@ -222,8 +336,9 @@ the limits of these numbers are in [`bench/`](bench/README.md).
 ```sh
 bun install
 bun run db        # PostgreSQL 18 in Docker on 127.0.0.1:54329, removed when stopped
-bun test          # about 20 seconds, the chaos test included
-bun run mutate    # about 3 minutes: breaks the library on purpose, the tests must notice
+bun test          # about 25 seconds, the chaos test included
+bun run mutate    # about 7 minutes: breaks the library on purpose, the tests must notice
+bun run mutate lease   # only the mutations with "lease" in their name
 bun check         # types
 bun fmt           # format
 docker stop skip-locked-pg
@@ -234,8 +349,7 @@ schema.
 
 ## Roadmap
 
-- **v0.2**: deduplication keys, priorities, recurring jobs, enqueueing many jobs in one
-  statement, retention of finished jobs, `stats()`.
+- **Next**: cron expressions and time zones for recurring jobs.
 - **v1.0**: design notes, an example app.
 
 ## License
