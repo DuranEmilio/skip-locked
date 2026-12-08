@@ -1,5 +1,6 @@
 // Checks the tests: breaks one guarantee at a time in a copy of the library and
 // expects test/queue.test.ts to fail. Needs the same PostgreSQL as the tests.
+// `bun run mutate lease` runs only the mutations with "lease" in their name.
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,15 +117,20 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
   ],
 ];
 
+const only = process.argv[2] ?? "";
 let caught = 0;
+let expected = 0;
 for (const [name, mutate] of mutations) {
   const mutated = mutate(original);
   if (mutated === original) {
+    expected++; // reported whatever the filter says: it means this script is out of date
     console.log(
       `not found  ${name}: the text to replace is not in src/index.ts`,
     );
     continue;
   }
+  if (!name.includes(only)) continue;
+  expected++;
   await Bun.write(join(copy, "src/index.ts"), mutated);
   const run = Bun.spawnSync(["bun", "test", "test/queue.test.ts"], {
     cwd: copy,
@@ -142,5 +148,5 @@ for (const [name, mutate] of mutations) {
 }
 rmSync(copy, { recursive: true, force: true });
 
-console.log(`\n${caught} of ${mutations.length} broken guarantees caught`);
-if (caught < mutations.length) process.exitCode = 1;
+console.log(`\n${caught} of ${expected} broken guarantees caught`);
+if (caught < expected) process.exitCode = 1;
