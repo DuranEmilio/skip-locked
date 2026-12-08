@@ -128,9 +128,14 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
     "a key also counts the jobs of other kinds",
     (s) =>
       s.replace(
-        "where name = ${name} and key = ${key ?? null} and state in ('pending', 'running')",
-        "where key = ${key ?? null} and state in ('pending', 'running')",
+        "where name = ${name} and key = ${key} and state in ('pending', 'running')",
+        "where key = ${key} and state in ('pending', 'running')",
       ),
+  ],
+  [
+    "enqueue with a key ignores the caller's transaction",
+    (s) =>
+      nth(s, "const [row] = await tx`", 2, "const [row] = await this.#sql`"),
   ],
   [
     "a key enqueued twice at the same moment is not looked up again",

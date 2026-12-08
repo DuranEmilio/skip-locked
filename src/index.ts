@@ -249,23 +249,33 @@ export class Queue {
         payload: T,
         { tx = this.#sql, runAt, priority = usual, key }: EnqueueOptions = {},
       ) => {
+        // The notification is part of the same statement, so PostgreSQL delivers it when
+        // the job becomes visible: at commit, and never after a rollback.
+        const insert = () => tx`
+          insert into ${this.#jobs} (name, payload, max_attempts, run_at, priority, key)
+          values (${name}, ${tx.json(payload ?? null)}, ${maxAttempts}, coalesce(${runAt ?? null}, now()), ${priority}, ${key ?? null})`;
+        const notify = () =>
+          tx`case when run_at <= now() then pg_notify(${this.#schema}, ${name}) end`;
+
+        if (key === undefined) {
+          const [row] = await tx`
+            with job as (${insert()} returning id, run_at)
+            select id, ${notify()} from job`;
+          return String(row.id);
+        }
         for (;;) {
-          // The notification is part of the same statement, so PostgreSQL delivers it when
-          // the job becomes visible: at commit, and never after a rollback.
           // The unique index on (name, key) decides whether the job is new. When it is
           // not, the second select returns the job that holds the key.
           const [row] = await tx`
             with job as (
-              insert into ${this.#jobs} (name, payload, max_attempts, run_at, priority, key)
-              values (${name}, ${tx.json(payload ?? null)}, ${maxAttempts}, coalesce(${runAt ?? null}, now()), ${priority}, ${key ?? null})
+              ${insert()}
               on conflict (name, key) where key is not null and state in ('pending', 'running') do nothing
               returning id, run_at
             )
-            select id, case when run_at <= now() then pg_notify(${this.#schema}, ${name}) end
-            from job
+            select id, ${notify()} from job
             union all
             select id, null from ${this.#jobs}
-            where name = ${name} and key = ${key ?? null} and state in ('pending', 'running')
+            where name = ${name} and key = ${key} and state in ('pending', 'running')
               and not exists (select from job)`;
           if (row) return String(row.id);
           // No row: another transaction committed this key after this statement began, so
