@@ -374,6 +374,67 @@ test("finished and failed jobs stay for as long as the worker keeps them", async
   });
 });
 
+test("stats() counts the jobs of each kind by state", async () => {
+  const { queue, work } = await setup();
+  const hold = gate();
+  const fast = queue.define("fast", () => {});
+  const slow = queue.define("slow", () => hold.closed);
+  const doomed = queue.define(
+    "doomed",
+    () => {
+      throw new Error("nope");
+    },
+    { maxAttempts: 1 },
+  );
+  expect(await queue.stats()).toEqual([]);
+
+  await fast.enqueueMany([null, null]);
+  await fast.enqueue(null, { runAt: new Date(Date.now() + 60_000) });
+  await sleep(50);
+  const [waiting] = await queue.stats();
+  expect(waiting).toEqual({
+    name: "fast",
+    pending: 2,
+    scheduled: 1,
+    running: 0,
+    completed: 0,
+    failed: 0,
+    wait: expect.any(Number),
+  });
+  expect(waiting!.wait).toBeGreaterThanOrEqual(50);
+  expect(waiting!.wait).toBeLessThan(5000);
+
+  // Kept forever. The lease is short so that the worker's housekeeping runs during the test
+  const errors: unknown[] = [];
+  work(queue, {
+    keepCompleted: Infinity,
+    lease: 150,
+    onError: (error, job) => job || errors.push(error),
+  });
+  await slow.enqueue(null);
+  await doomed.enqueue(null);
+  const none = {
+    pending: 0,
+    scheduled: 0,
+    running: 0,
+    completed: 0,
+    failed: 0,
+  };
+  const after = [
+    { ...none, name: "doomed", failed: 1, wait: null },
+    { ...none, name: "fast", scheduled: 1, completed: 2, wait: null },
+    { ...none, name: "slow", running: 1, wait: null },
+  ];
+  await until("the counts after the jobs ran", async () => {
+    return Bun.deepEquals(await queue.stats(), after);
+  }).catch(() => {});
+  expect(await queue.stats()).toEqual(after);
+  await sleep(200);
+  expect(await queue.stats()).toEqual(after);
+  expect(errors).toEqual([]);
+  hold.open();
+});
+
 test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
   const { another, work, rows } = await setup();
   let runs = 0;

@@ -66,6 +66,21 @@ export type Worker = {
   stop(options?: { timeout?: number }): Promise<void>;
 };
 
+/** The jobs of one kind, counted by state. */
+export type Stats = {
+  name: string;
+  /** Due, and waiting for a worker to be free. */
+  pending: number;
+  /** Not due yet: delayed, or waiting for the next attempt. */
+  scheduled: number;
+  running: number;
+  /** Finished, and kept because of `keepCompleted`. */
+  completed: number;
+  failed: number;
+  /** Milliseconds the longest-waiting pending job has been due. `null` when none is pending. */
+  wait: number | null;
+};
+
 type Definition = {
   handler: (payload: any, job: Job) => unknown;
   maxAttempts: number;
@@ -243,6 +258,23 @@ export class Queue {
         return rows.map((row: { id: unknown }) => String(row.id));
       },
     };
+  }
+
+  /** Counts the jobs of each kind. A kind with no job in the table is not in the list. */
+  async stats(): Promise<Stats[]> {
+    // ponytail: reads the whole table. With millions of kept jobs, call it less often.
+    const rows = await this.#sql`
+      select name,
+        count(*) filter (where state = 'pending' and run_at <= now())::int as pending,
+        count(*) filter (where state = 'pending' and run_at > now())::int as scheduled,
+        count(*) filter (where state = 'running')::int as running,
+        count(*) filter (where state = 'completed')::int as completed,
+        count(*) filter (where state = 'failed')::int as failed,
+        (extract(epoch from now() - min(run_at) filter (where state = 'pending' and run_at <= now())) * 1000)::float8 as wait
+      from ${this.#jobs}
+      group by name
+      order by name`;
+    return [...rows];
   }
 
   /** Starts running the jobs defined so far, and those defined later. */
