@@ -458,6 +458,40 @@ test("a recurring job is enqueued once per interval, however many workers there 
   expect(enqueued[0]).toMatchObject({ payload: null, priority: 2 });
 }, 10_000);
 
+test("a claim reads a few jobs from the index, not every job that is due", async () => {
+  const { schema, work } = await setup();
+  // Connections of its own: PostgreSQL publishes what they read when they close
+  const pool = new SQL(url, { max: 4 });
+  cleanup.push(() => pool.close());
+  const queue = new Queue(pool, { schema });
+  let runs = 0;
+  const job = queue.define("many", () => void runs++);
+  // A new table has no statistics, which is when the planner would rather sort all of it
+  const total = 20_000;
+  await job.enqueueMany(Array.from({ length: total }, () => null));
+
+  const worker = work(queue, { concurrency: 10 });
+  await until("the first 2000 jobs", () => runs >= 2000, 20_000);
+  await worker.stop();
+  await pool.close();
+
+  const [index] = await until(
+    "the counters of the closed connections",
+    async () => {
+      const counters = await sql`
+      select idx_scan::int as scans, idx_tup_read::float8 as read from pg_stat_user_indexes
+      where schemaname = ${schema} and indexrelname = 'jobs_pending'`;
+      return counters[0]?.scans >= 200 ? counters : undefined;
+    },
+  );
+  expect(index.read / index.scans).toBeLessThan(200);
+  // Nor does joining the claimed jobs back to the table read all of it
+  const [table] = await sql`
+    select seq_tup_read::float8 as read from pg_stat_user_tables
+    where schemaname = ${schema} and relname = 'jobs'`;
+  expect(table.read).toBeLessThan(total);
+}, 30_000);
+
 test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
   const { another, work, rows } = await setup();
   let runs = 0;
@@ -681,7 +715,7 @@ test("migrate() can run from many instances at once, and again later", async () 
     `select version from "${schema}".migrations`,
   );
   expect(versions.map((row: { version: number }) => row.version)).toEqual([
-    1, 2, 3, 4, 5,
+    1, 2, 3, 4, 5, 6,
   ]);
 });
 

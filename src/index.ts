@@ -133,6 +133,22 @@ const MIGRATIONS = [
      name text primary key,
      slot timestamptz not null
    );`,
+  // The jobs a worker may claim, locked. SKIP LOCKED: workers claiming at the same moment
+  // take different rows instead of waiting for each other.
+  // It is a function so that it can forbid sorting. The planner then has to walk
+  // jobs_pending in order and stop at the limit. Left to choose, it reads and sorts every
+  // due job whenever the table's statistics are missing or out of date, and a table that
+  // fills and empties has such statistics often.
+  // `rows 10` because the planner otherwise assumes that a function returns 1000 rows,
+  // and joins them to the table by reading all of it.
+  `create function $schema.due(names text[], slots int) returns setof bigint
+   language sql rows 10 set enable_sort = off as $$
+     select id from $schema.jobs
+     where state = 'pending' and run_at <= now() and name = any(names)
+     order by priority desc, run_at, id
+     limit slots
+     for update skip locked
+   $$;`,
 ];
 
 const defaultBackoff = (attempt: number) =>
@@ -151,6 +167,7 @@ export class Queue {
   readonly #schema: string;
   readonly #jobs: SQL.Query<unknown>; // the quoted name of the jobs table, to put in queries
   readonly #schedules: SQL.Query<unknown>;
+  readonly #due: SQL.Query<unknown>; // the function that picks the jobs to claim
   readonly #definitions = new Map<string, Definition>();
 
   /** `schema` holds the queue's tables and names its notification channel. */
@@ -165,6 +182,7 @@ export class Queue {
     this.#schema = schema;
     this.#jobs = sql(`${schema}.jobs`);
     this.#schedules = sql(`${schema}.schedules`);
+    this.#due = sql(`${schema}.due`);
   }
 
   /** Creates or updates the queue's tables. Safe to call on every start, from every instance at once. */
@@ -310,6 +328,7 @@ export class Queue {
     const sql = this.#sql;
     const jobs = this.#jobs;
     const schedules = this.#schedules;
+    const due = this.#due;
     const definitions = this.#definitions;
     // What this worker holds: job id → the attempt it is running. `attempts` only ever
     // grows, so (id, attempt) names one reservation, and every write below checks it. A
@@ -422,19 +441,13 @@ export class Queue {
         const free = stopping ? 0 : concurrency - running.size + done.length;
         if (done.length > 0 || free > 0) {
           try {
-            // SKIP LOCKED: workers claiming at the same moment take different rows instead
-            // of waiting for each other.
             const rows = await sql`
               with done as (
                 ${save()} ${mine(done)}
                 where j.id = mine.id and j.attempts = mine.attempts and j.state = 'running'
               ),
               next as materialized (
-                select id from ${jobs}
-                where state = 'pending' and run_at <= now() and name = any(${[...definitions.keys()]})
-                order by priority desc, run_at, id
-                limit ${free}
-                for update skip locked
+                select id from ${due}(${[...definitions.keys()]}::text[], ${free}::int) as id
               )
               update ${jobs} j set
                 state = 'running',

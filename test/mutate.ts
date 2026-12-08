@@ -113,7 +113,7 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
   ],
   [
     "claims more jobs than free slots",
-    (s) => s.replace("limit ${free}", "limit ${free + 5}"),
+    (s) => s.replace("${free}::int", "${free + 5}::int"),
   ],
   [
     "priorities are ignored",
@@ -172,6 +172,14 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
   [
     "every worker enqueues the recurring job",
     (s) => s.replace("where s.slot < excluded.slot", ""),
+  ],
+  [
+    "the planner may sort every due job to claim a few",
+    (s) => s.replace(" set enable_sort = off", ""),
+  ],
+  [
+    "the planner expects a claim to return 1000 jobs",
+    (s) => s.replace(" rows 10 ", " "),
   ],
 ];
 
