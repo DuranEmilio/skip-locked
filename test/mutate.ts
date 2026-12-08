@@ -137,6 +137,18 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
     (s) =>
       s.replace("if (row) return String(row.id);", "return String(row?.id);"),
   ],
+  [
+    "enqueueMany ignores the caller's transaction",
+    (s) => s.replace("const rows = await tx`", "const rows = await this.#sql`"),
+  ],
+  [
+    "no notification on enqueueMany",
+    (s) =>
+      s.replace(
+        "(select pg_notify(${this.#schema}, ${name}) where coalesce(${runAt ?? null}::timestamptz, now()) <= now())",
+        "null",
+      ),
+  ],
 ];
 
 const only = process.argv[2] ?? "";

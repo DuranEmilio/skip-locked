@@ -302,6 +302,38 @@ test("a key holds at most one job of its kind, waiting or running", async () => 
   expect(await sync.enqueue("later", { key: "user-1" })).not.toBe(first);
 });
 
+test("enqueueMany() adds a job per payload, in order, or none if its transaction rolls back", async () => {
+  const { queue, work, rows } = await setup();
+  const seen: unknown[] = [];
+  const job = queue.define<unknown>(
+    "bulk",
+    (payload) => void seen.push(payload),
+    { maxAttempts: 2 },
+  );
+  expect(await job.enqueueMany([])).toEqual([]);
+
+  const payloads = [...Array.from({ length: 500 }, (_, n) => n), null, "text"];
+  const ids = await job.enqueueMany(payloads, { priority: 3 });
+  const saved = await rows();
+  expect(saved.map((row) => String(row.id))).toEqual(ids);
+  expect(saved.map((row) => row.payload)).toEqual(payloads);
+  expect(
+    saved.filter((row) => row.priority !== 3 || row.max_attempts !== 2),
+  ).toEqual([]);
+
+  const rolledBack = sql.begin(async (tx) => {
+    await job.enqueueMany([1, 2, 3], { tx });
+    throw new Error("the business logic failed");
+  });
+  await expect(rolledBack).rejects.toThrow("the business logic failed");
+  expect(await rows()).toHaveLength(payloads.length);
+
+  work();
+  await until("every job", async () => {
+    return seen.length === payloads.length && (await rows()).length === 0;
+  });
+});
+
 test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
   const { another, work, rows } = await setup();
   let runs = 0;
@@ -462,8 +494,8 @@ test("stop() past its timeout aborts the job and hands it back", async () => {
 
 test("a notification wakes the worker without waiting for the poll", async () => {
   const { schema, queue, work } = await setup();
-  let ran = false;
-  const job = queue.define("urgent", () => void (ran = true));
+  let ran = 0;
+  const job = queue.define("urgent", () => void ran++);
   work(queue, { pollInterval: 60_000 });
   await until("the worker to listen", async () => {
     const listening =
@@ -473,7 +505,9 @@ test("a notification wakes the worker without waiting for the poll", async () =>
   await sleep(100); // lets the worker's first claim, which finds nothing, finish
 
   await job.enqueue(null);
-  await until("the job", () => ran, 1500);
+  await until("the job", () => ran === 1, 1500);
+  await job.enqueueMany([null, null]);
+  await until("the jobs enqueued together", () => ran === 3, 1500);
 });
 
 test("polling finds a job that no notification announced", async () => {

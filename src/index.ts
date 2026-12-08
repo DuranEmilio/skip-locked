@@ -205,6 +205,29 @@ export class Queue {
           // next try sees it.
         }
       },
+      /** Adds one job per payload in a single statement. Resolves with their ids, in the same order. */
+      enqueueMany: async (
+        payloads: T[],
+        {
+          tx = this.#sql,
+          runAt,
+          priority = usual,
+        }: Omit<EnqueueOptions, "key"> = {},
+      ): Promise<string[]> => {
+        if (payloads.length === 0) return [];
+        // The payloads travel as one JSON array, so the statement is the same for any number
+        const rows = await tx`
+          with job as (
+            insert into ${this.#jobs} (name, payload, max_attempts, run_at, priority)
+            select ${name}::text, payload, ${maxAttempts}::int, coalesce(${runAt ?? null}::timestamptz, now()), ${priority}::int
+            from jsonb_array_elements(${tx.json(payloads)}::jsonb) with ordinality as item (payload, n)
+            order by n
+            returning id
+          )
+          select id, (select pg_notify(${this.#schema}, ${name}) where coalesce(${runAt ?? null}::timestamptz, now()) <= now())
+          from job`;
+        return rows.map((row: { id: unknown }) => String(row.id));
+      },
     };
   }
 
