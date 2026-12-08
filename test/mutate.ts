@@ -169,6 +169,10 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
     "a failed job does not record when it failed",
     (s) => s.replace("finished_at = case when ${final} then now() end,", ""),
   ],
+  [
+    "every worker enqueues the recurring job",
+    (s) => s.replace("where s.slot < excluded.slot", ""),
+  ],
 ];
 
 const only = process.argv[2] ?? "";

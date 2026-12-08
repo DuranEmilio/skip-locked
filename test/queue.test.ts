@@ -435,6 +435,29 @@ test("stats() counts the jobs of each kind by state", async () => {
   hold.open();
 });
 
+test("a recurring job is enqueued once per interval, however many workers there are", async () => {
+  const { queue, jobs, another, work } = await setup();
+  expect(() => queue.define("too often", () => {}, { every: 10 })).toThrow(
+    '"every" must be 1000 ms or more',
+  );
+
+  let runs = 0;
+  for (const process of [another(), another(), another()]) {
+    process.define("report", () => void runs++, { every: 1000, priority: 2 });
+    work(process, { keepCompleted: 60_000 });
+  }
+  await until("three runs", () => runs >= 3, 6000);
+
+  const enqueued =
+    await sql`select * from ${jobs} where name = 'report' order by run_at`;
+  const slots = enqueued.map((row: { run_at: Date }) => row.run_at.getTime());
+  expect(slots.length).toBeGreaterThanOrEqual(3);
+  // Each job is on a second of its own: no worker enqueued a run another had enqueued
+  expect(slots.filter((slot: number) => slot % 1000 !== 0)).toEqual([]);
+  expect(new Set(slots).size).toBe(slots.length);
+  expect(enqueued[0]).toMatchObject({ payload: null, priority: 2 });
+}, 10_000);
+
 test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
   const { another, work, rows } = await setup();
   let runs = 0;
@@ -658,7 +681,7 @@ test("migrate() can run from many instances at once, and again later", async () 
     `select version from "${schema}".migrations`,
   );
   expect(versions.map((row: { version: number }) => row.version)).toEqual([
-    1, 2, 3, 4,
+    1, 2, 3, 4, 5,
   ]);
 });
 

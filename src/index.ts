@@ -10,6 +10,12 @@ export type JobOptions = {
   backoff?: (attempt: number) => number;
   /** The priority of jobs enqueued without one. Default 0. */
   priority?: number;
+  /**
+   * Makes the job recurring: the workers enqueue it themselves, with a `null` payload, once
+   * every this many milliseconds (1000 or more). Runs follow the clock, not the moment the
+   * worker started: every hour means at :00, every 24 hours means at 00:00 UTC.
+   */
+  every?: number;
 };
 
 export type EnqueueOptions = {
@@ -86,6 +92,7 @@ type Definition = {
   maxAttempts: number;
   backoff: (attempt: number) => number;
   priority: number;
+  every?: number;
 };
 
 // Applied in order by migrate(), each one once. A released migration is never edited:
@@ -121,6 +128,11 @@ const MIGRATIONS = [
      check (state in ('pending', 'running', 'failed', 'completed'));
    create index jobs_finished on $schema.jobs (state, finished_at)
    where state in ('completed', 'failed');`,
+  // The latest run of each recurring job that has been enqueued
+  `create table $schema.schedules (
+     name text primary key,
+     slot timestamptz not null
+   );`,
 ];
 
 const defaultBackoff = (attempt: number) =>
@@ -138,6 +150,7 @@ export class Queue {
   readonly #sql: SQL;
   readonly #schema: string;
   readonly #jobs: SQL.Query<unknown>; // the quoted name of the jobs table, to put in queries
+  readonly #schedules: SQL.Query<unknown>;
   readonly #definitions = new Map<string, Definition>();
 
   /** `schema` holds the queue's tables and names its notification channel. */
@@ -151,6 +164,7 @@ export class Queue {
     this.#sql = sql;
     this.#schema = schema;
     this.#jobs = sql(`${schema}.jobs`);
+    this.#schedules = sql(`${schema}.schedules`);
   }
 
   /** Creates or updates the queue's tables. Safe to call on every start, from every instance at once. */
@@ -194,6 +208,12 @@ export class Queue {
     if (this.#definitions.has(name)) {
       throw new Error(`skip-locked: job "${name}" is already defined`);
     }
+    const { every } = options;
+    if (every !== undefined && !(every >= 1000 && every < Infinity)) {
+      throw new Error(
+        `skip-locked: "every" must be 1000 ms or more, got ${every}`,
+      );
+    }
     const maxAttempts = options.maxAttempts ?? 5;
     const usual = options.priority ?? 0;
     this.#definitions.set(name, {
@@ -201,6 +221,7 @@ export class Queue {
       maxAttempts,
       backoff: options.backoff ?? defaultBackoff,
       priority: usual,
+      every,
     });
 
     return {
@@ -288,6 +309,7 @@ export class Queue {
   }: WorkerOptions = {}): Worker {
     const sql = this.#sql;
     const jobs = this.#jobs;
+    const schedules = this.#schedules;
     const definitions = this.#definitions;
     // What this worker holds: job id → the attempt it is running. `attempts` only ever
     // grows, so (id, attempt) names one reservation, and every write below checks it. A
@@ -486,6 +508,54 @@ export class Queue {
       }
     }, lease / 3);
 
+    // Recurring jobs. Time is cut into slots of `every` ms counted from 1970, the same for
+    // every worker. Twice per slot each worker asks for the job of the next slot to exist.
+    // `schedules` holds the last slot that got its job: the first worker to ask moves it
+    // forward and enqueues, and the others find it moved and add nothing. Slots that pass
+    // while no worker is running are skipped, not caught up.
+    // ponytail: the statement takes a row lock and commits even when there is nothing to
+    // add. Fine for tens of recurring jobs; with thousands, check with a select first.
+    let ticker: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      const recurring = [...definitions].flatMap(
+        ([name, { every, maxAttempts, priority }]) =>
+          every ? [{ name, every, maxAttempts, priority }] : [],
+      );
+      if (recurring.length > 0) {
+        try {
+          await sql`
+            with recurring as (
+              select * from unnest(
+                ${recurring.map((job) => job.name)}::text[],
+                ${recurring.map((job) => job.every)}::float8[],
+                ${recurring.map((job) => job.maxAttempts)}::int[],
+                ${recurring.map((job) => job.priority)}::int[]
+              ) as recurring (name, every, max_attempts, priority)
+            ),
+            next as (
+              insert into ${schedules} as s (name, slot)
+              select name, date_bin(every * interval '1 millisecond', now(), 'epoch') + every * interval '1 millisecond'
+              from recurring
+              on conflict (name) do update set slot = excluded.slot
+              where s.slot < excluded.slot
+              returning name, slot
+            )
+            insert into ${jobs} (name, payload, max_attempts, run_at, priority)
+            select name, 'null', max_attempts, slot, priority
+            from next join recurring using (name)`;
+        } catch (error) {
+          onError(error);
+        }
+      }
+      if (!stopping) {
+        ticker = setTimeout(
+          tick,
+          Math.min(lease / 3, ...recurring.map((job) => job.every / 2)),
+        );
+      }
+    };
+    tick();
+
     // Without LISTEN (a pooler in transaction mode, for example) polling still finds every job
     let subscription: SQL.ListenSubscription | undefined;
     const listening = sql
@@ -503,6 +573,7 @@ export class Queue {
           await listening;
           await subscription?.unlisten();
           clearInterval(beat);
+          clearTimeout(ticker);
 
           if (running.size > 0) {
             for (const { abort } of running.values()) {
