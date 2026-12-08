@@ -334,6 +334,46 @@ test("enqueueMany() adds a job per payload, in order, or none if its transaction
   });
 });
 
+test("finished and failed jobs stay for as long as the worker keeps them", async () => {
+  const { queue, work, rows } = await setup();
+  const fine = queue.define("fine", () => {});
+  const doomed = queue.define(
+    "doomed",
+    () => {
+      throw new Error("nope");
+    },
+    { maxAttempts: 1 },
+  );
+  work(queue, { lease: 150, keepCompleted: 700, keepFailed: 1500 });
+  await fine.enqueue({ n: 1 });
+  await doomed.enqueue(null);
+
+  const kept = await until("both jobs to end", async () => {
+    const all = await rows();
+    return all.every((row) => row.finished_at) ? all : undefined;
+  });
+  expect(kept).toMatchObject([
+    {
+      name: "fine",
+      state: "completed",
+      attempts: 1,
+      locked_until: null,
+      payload: { n: 1 },
+    },
+    { name: "doomed", state: "failed", attempts: 1 },
+  ]);
+  await sleep(350);
+  expect(await rows()).toHaveLength(2);
+
+  await until("the completed job to be deleted", async () => {
+    return (await rows()).length === 1;
+  });
+  expect(await rows()).toMatchObject([{ name: "doomed" }]);
+  await until("the failed job to be deleted", async () => {
+    return (await rows()).length === 0;
+  });
+});
+
 test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
   const { another, work, rows } = await setup();
   let runs = 0;
@@ -556,7 +596,9 @@ test("migrate() can run from many instances at once, and again later", async () 
   const versions = await sql.unsafe(
     `select version from "${schema}".migrations`,
   );
-  expect(versions).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+  expect(versions.map((row: { version: number }) => row.version)).toEqual([
+    1, 2, 3, 4,
+  ]);
 });
 
 // The tables as the first release created them, with the jobs an upgrade finds there
@@ -606,6 +648,7 @@ test("migrate() upgrades the tables of the first release and keeps their jobs", 
   expect(rows).toMatchObject([
     { payload: "failed", state: "failed", attempts: 5, last_error: "it broke" },
   ]);
+  expect(rows[0].finished_at).toBeInstanceOf(Date); // so that keepFailed applies to it too
 });
 
 test("rejects a schema name that is not a plain identifier", () => {

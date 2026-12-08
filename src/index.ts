@@ -47,6 +47,13 @@ export type WorkerOptions = {
   lease?: number;
   /** Milliseconds between checks for jobs no notification announced. Default 1000. */
   pollInterval?: number;
+  /**
+   * Milliseconds a finished job stays in the table, as `completed`. Default 0: it is deleted
+   * the moment it finishes. `Infinity` keeps it forever.
+   */
+  keepCompleted?: number;
+  /** Milliseconds a `failed` job stays in the table. Default `Infinity`: forever. */
+  keepFailed?: number;
   /** Called with every handler failure (with its job) and every internal error. Default `console.error`. */
   onError?: (error: unknown, job?: Job) => void;
 };
@@ -92,6 +99,13 @@ const MIGRATIONS = [
   `alter table $schema.jobs add column key text;
    create unique index jobs_key on $schema.jobs (name, key)
    where key is not null and state in ('pending', 'running');`,
+  `alter table $schema.jobs add column finished_at timestamptz;
+   update $schema.jobs set finished_at = now() where state = 'failed';
+   alter table $schema.jobs drop constraint jobs_state_check;
+   alter table $schema.jobs add constraint jobs_state_check
+     check (state in ('pending', 'running', 'failed', 'completed'));
+   create index jobs_finished on $schema.jobs (state, finished_at)
+   where state in ('completed', 'failed');`,
 ];
 
 const defaultBackoff = (attempt: number) =>
@@ -236,6 +250,8 @@ export class Queue {
     concurrency = 10,
     lease = 30_000,
     pollInterval = 1000,
+    keepCompleted = 0,
+    keepFailed = Infinity,
     onError = console.error,
   }: WorkerOptions = {}): Worker {
     const sql = this.#sql;
@@ -276,9 +292,13 @@ export class Queue {
     const mine = (ids = [...running.keys()]) =>
       sql`unnest(${ids}::bigint[], ${ids.map((id) => running.get(id)!.attempt)}::int[]) as mine (id, attempts)`;
 
-    // Jobs whose handler finished and whose row is still to be deleted. The loop deletes
-    // them in the same statement that claims the next ones.
+    // Jobs whose handler finished and whose row still says `running`. The loop saves them
+    // in the same statement that claims the next ones: deleted, or kept as `completed`.
     const finished: string[] = [];
+    const save = () =>
+      keepCompleted > 0
+        ? sql`update ${jobs} j set state = 'completed', locked_until = null, finished_at = now() from`
+        : sql`delete from ${jobs} j using`;
     let deadline = Infinity; // set by stop(): when to give up on the jobs still running
 
     const run = async (row: {
@@ -325,6 +345,7 @@ export class Queue {
             state = ${final ? "failed" : "pending"},
             run_at = now() + ${delay} * interval '1 millisecond',
             locked_until = null,
+            finished_at = case when ${final} then now() end,
             last_error = ${error instanceof Error ? (error.stack ?? error.message) : String(error)}
           where id = ${id} and state = 'running' and attempts = ${row.attempts}`;
       } catch (error) {
@@ -336,7 +357,7 @@ export class Queue {
       }
     };
 
-    // Each turn is one statement: it deletes the jobs that finished since the last turn and
+    // Each turn is one statement: it saves the jobs that finished since the last turn and
     // claims as many as there are free slots. Whatever finishes while it is on its way
     // waits for the next turn, so a busy worker pays one round trip and one commit for
     // many jobs, and an idle one still acts at once.
@@ -351,7 +372,7 @@ export class Queue {
             // of waiting for each other.
             const rows = await sql`
               with done as (
-                delete from ${jobs} j using ${mine(done)}
+                ${save()} ${mine(done)}
                 where j.id = mine.id and j.attempts = mine.attempts and j.state = 'running'
               ),
               next as materialized (
@@ -411,10 +432,17 @@ export class Queue {
         }
         // Rescue the jobs of workers that died: back to the queue, or failed when there
         // are no attempts left, so a job that kills its worker cannot loop forever.
+        // The same statement deletes the kept jobs whose time is up. A null time never is.
         const rescued = await sql`
+          with expired as (
+            delete from ${jobs}
+            where (state = 'completed' and finished_at < now() - ${keepCompleted === Infinity ? null : keepCompleted} * interval '1 millisecond')
+               or (state = 'failed' and finished_at < now() - ${keepFailed === Infinity ? null : keepFailed} * interval '1 millisecond')
+          )
           update ${jobs} set
             state = case when attempts >= max_attempts then 'failed' else 'pending' end,
             locked_until = null,
+            finished_at = case when attempts >= max_attempts then now() end,
             last_error = 'lease expired: the worker running attempt ' || attempts || ' stopped renewing it'
           where state = 'running' and locked_until < now()
           returning id`;

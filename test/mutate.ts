@@ -149,6 +149,26 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
         "null",
       ),
   ],
+  [
+    "kept jobs are deleted at once",
+    (s) =>
+      s.replace(
+        "finished_at < now() - ${keepCompleted === Infinity ? null : keepCompleted} * interval '1 millisecond'",
+        "finished_at < now()",
+      ),
+  ],
+  [
+    "completed jobs are never deleted",
+    (s) =>
+      s.replace(
+        "(state = 'completed' and finished_at <",
+        "(false and finished_at <",
+      ),
+  ],
+  [
+    "a failed job does not record when it failed",
+    (s) => s.replace("finished_at = case when ${final} then now() end,", ""),
+  ],
 ];
 
 const only = process.argv[2] ?? "";
