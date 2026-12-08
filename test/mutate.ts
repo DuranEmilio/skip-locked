@@ -120,6 +120,23 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
     (s) =>
       s.replace("order by priority desc, run_at, id", "order by run_at, id"),
   ],
+  [
+    "the deduplication key is not saved",
+    (s) => s.replace("${priority}, ${key ?? null})", "${priority}, null)"),
+  ],
+  [
+    "a key also counts the jobs of other kinds",
+    (s) =>
+      s.replace(
+        "where name = ${name} and key = ${key ?? null} and state in ('pending', 'running')",
+        "where key = ${key ?? null} and state in ('pending', 'running')",
+      ),
+  ],
+  [
+    "a key enqueued twice at the same moment is not looked up again",
+    (s) =>
+      s.replace("if (row) return String(row.id);", "return String(row?.id);"),
+  ],
 ];
 
 const only = process.argv[2] ?? "";

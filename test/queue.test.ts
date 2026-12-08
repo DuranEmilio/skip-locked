@@ -249,6 +249,59 @@ test("jobs with a higher priority start first, and the oldest among equals", asy
   ]);
 });
 
+test("a key holds at most one job of its kind, waiting or running", async () => {
+  const { queue, another, work, rows } = await setup();
+  const hold = gate();
+  const runs: string[] = [];
+  const sync = queue.define<string>("sync", async (payload) => {
+    runs.push(payload);
+    await hold.closed;
+  });
+  const other = queue.define("other", () => {});
+
+  const first = await sync.enqueue("first", { key: "user-1" });
+  expect(await sync.enqueue("again", { key: "user-1" })).toBe(first);
+  expect(await sync.enqueue("someone else", { key: "user-2" })).not.toBe(first);
+  expect(await other.enqueue(null, { key: "user-1" })).not.toBe(first); // keys belong to a kind
+  expect(await rows()).toMatchObject([
+    { name: "sync", key: "user-1", payload: "first" },
+    { name: "sync", key: "user-2" },
+    { name: "other", key: "user-1" },
+  ]);
+
+  // Many processes at the same moment: one of them adds the job and all get its id
+  const processes = [another(), another(), another()].map((process) =>
+    process.define("sync", () => {}),
+  );
+  const sameMoment = await Promise.all(
+    Array.from({ length: 30 }, (_, n) =>
+      processes[n % 3]!.enqueue("raced", { key: "user-3" }),
+    ),
+  );
+  expect(new Set(sameMoment).size).toBe(1);
+  expect((await rows()).filter((row) => row.key === "user-3")).toHaveLength(1);
+
+  // A transaction that rolls back does not keep the key
+  const rolledBack = sql.begin(async (tx) => {
+    await sync.enqueue("rolled back", { tx, key: "user-4" });
+    throw new Error("the business logic failed");
+  });
+  await expect(rolledBack).rejects.toThrow("the business logic failed");
+  expect((await rows()).filter((row) => row.key === "user-4")).toEqual([]);
+
+  work(queue, { concurrency: 1 });
+  await until("the first job to start", () => runs.length === 1);
+  expect(await sync.enqueue("while it runs", { key: "user-1" })).toBe(first);
+
+  hold.open();
+  await until("the kept jobs to finish", async () => {
+    return (await rows()).length === 0;
+  });
+  expect(runs).toEqual(["first", "someone else", "raced"]);
+  // The job finished, so the key is free again
+  expect(await sync.enqueue("later", { key: "user-1" })).not.toBe(first);
+});
+
 test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
   const { another, work, rows } = await setup();
   let runs = 0;
@@ -469,7 +522,7 @@ test("migrate() can run from many instances at once, and again later", async () 
   const versions = await sql.unsafe(
     `select version from "${schema}".migrations`,
   );
-  expect(versions).toEqual([{ version: 1 }, { version: 2 }]);
+  expect(versions).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
 });
 
 // The tables as the first release created them, with the jobs an upgrade finds there

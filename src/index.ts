@@ -19,6 +19,11 @@ export type EnqueueOptions = {
   runAt?: Date;
   /** An integer. Among the jobs that are due, the highest starts first; ties go to the oldest. */
   priority?: number;
+  /**
+   * At most one job of this kind with this key is waiting or running. While there is one,
+   * enqueueing again adds nothing and resolves with the id of that job, which is not changed.
+   */
+  key?: string;
 };
 
 /** What a handler knows about the run it is part of. */
@@ -84,6 +89,9 @@ const MIGRATIONS = [
   `alter table $schema.jobs add column priority int not null default 0;
    drop index $schema.jobs_pending;
    create index jobs_pending on $schema.jobs (priority desc, run_at, id) where state = 'pending';`,
+  `alter table $schema.jobs add column key text;
+   create unique index jobs_key on $schema.jobs (name, key)
+   where key is not null and state in ('pending', 'running');`,
 ];
 
 const defaultBackoff = (attempt: number) =>
@@ -171,19 +179,31 @@ export class Queue {
       /** Adds a job and resolves with its id. */
       enqueue: async (
         payload: T,
-        { tx = this.#sql, runAt, priority = usual }: EnqueueOptions = {},
+        { tx = this.#sql, runAt, priority = usual, key }: EnqueueOptions = {},
       ) => {
-        // The notification is part of the same statement, so PostgreSQL delivers it when
-        // the job becomes visible: at commit, and never after a rollback.
-        const [row] = await tx`
-          with job as (
-            insert into ${this.#jobs} (name, payload, max_attempts, run_at, priority)
-            values (${name}, ${tx.json(payload ?? null)}, ${maxAttempts}, coalesce(${runAt ?? null}, now()), ${priority})
-            returning id, run_at
-          )
-          select id, case when run_at <= now() then pg_notify(${this.#schema}, ${name}) end
-          from job`;
-        return String(row.id);
+        for (;;) {
+          // The notification is part of the same statement, so PostgreSQL delivers it when
+          // the job becomes visible: at commit, and never after a rollback.
+          // The unique index on (name, key) decides whether the job is new. When it is
+          // not, the second select returns the job that holds the key.
+          const [row] = await tx`
+            with job as (
+              insert into ${this.#jobs} (name, payload, max_attempts, run_at, priority, key)
+              values (${name}, ${tx.json(payload ?? null)}, ${maxAttempts}, coalesce(${runAt ?? null}, now()), ${priority}, ${key ?? null})
+              on conflict (name, key) where key is not null and state in ('pending', 'running') do nothing
+              returning id, run_at
+            )
+            select id, case when run_at <= now() then pg_notify(${this.#schema}, ${name}) end
+            from job
+            union all
+            select id, null from ${this.#jobs}
+            where name = ${name} and key = ${key ?? null} and state in ('pending', 'running')
+              and not exists (select from job)`;
+          if (row) return String(row.id);
+          // No row: another transaction committed this key after this statement began, so
+          // the insert met its job and the select, which reads older data, did not. The
+          // next try sees it.
+        }
       },
     };
   }
