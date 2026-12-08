@@ -115,6 +115,11 @@ const mutations: [name: string, mutate: (source: string) => string][] = [
     "claims more jobs than free slots",
     (s) => s.replace("limit ${free}", "limit ${free + 5}"),
   ],
+  [
+    "priorities are ignored",
+    (s) =>
+      s.replace("order by priority desc, run_at, id", "order by run_at, id"),
+  ],
 ];
 
 const only = process.argv[2] ?? "";

@@ -221,6 +221,34 @@ test("a delayed job does not start before its time", async () => {
   expect(startedAt!.getTime()).toBeGreaterThanOrEqual(run_at.getTime());
 });
 
+test("jobs with a higher priority start first, and the oldest among equals", async () => {
+  const { queue, work } = await setup();
+  const order: string[] = [];
+  const job = queue.define<string>("ranked", (label) => void order.push(label));
+  const urgent = queue.define<string>(
+    "urgent",
+    (label) => void order.push(label),
+    { priority: 9 },
+  );
+  await job.enqueue("normal 1");
+  await job.enqueue("high 1", { priority: 5 });
+  await job.enqueue("low", { priority: -1 });
+  await urgent.enqueue("urgent by default");
+  await job.enqueue("high 2", { priority: 5 });
+  await job.enqueue("normal 2");
+
+  work(queue, { concurrency: 1 });
+  await until("every job", () => order.length === 6);
+  expect(order).toEqual([
+    "urgent by default",
+    "high 1",
+    "high 2",
+    "normal 1",
+    "normal 2",
+    "low",
+  ]);
+});
+
 test("a job longer than the lease runs once, because its worker keeps renewing it", async () => {
   const { another, work, rows } = await setup();
   let runs = 0;
@@ -441,7 +469,56 @@ test("migrate() can run from many instances at once, and again later", async () 
   const versions = await sql.unsafe(
     `select version from "${schema}".migrations`,
   );
-  expect(versions).toEqual([{ version: 1 }]);
+  expect(versions).toEqual([{ version: 1 }, { version: 2 }]);
+});
+
+// The tables as the first release created them, with the jobs an upgrade finds there
+const RELEASED_0_1 = `
+  create table $schema.migrations (
+    version int primary key,
+    applied_at timestamptz not null default now()
+  );
+  insert into $schema.migrations (version) values (1);
+  create table $schema.jobs (
+    id bigint generated always as identity primary key,
+    name text not null,
+    payload jsonb not null,
+    state text not null default 'pending' check (state in ('pending', 'running', 'failed')),
+    run_at timestamptz not null default now(),
+    attempts int not null default 0,
+    max_attempts int not null,
+    locked_until timestamptz,
+    last_error text,
+    created_at timestamptz not null default now()
+  );
+  create index jobs_pending on $schema.jobs (run_at, id) where state = 'pending';
+  create index jobs_running on $schema.jobs (locked_until) where state = 'running';
+  insert into $schema.jobs (name, payload, max_attempts) values ('old', '"waiting"', 5);
+  insert into $schema.jobs (name, payload, max_attempts, state, attempts, last_error)
+  values ('old', '"failed"', 5, 'failed', 5, 'it broke');`;
+
+test("migrate() upgrades the tables of the first release and keeps their jobs", async () => {
+  const schema = `test_${process.pid}_${++schemas}`;
+  await sql.unsafe(`create schema "${schema}"`);
+  cleanup.push(() => sql.unsafe(`drop schema "${schema}" cascade`));
+  await sql.unsafe(RELEASED_0_1.replaceAll("$schema", `"${schema}"`));
+
+  const queue = new Queue(sql, { schema });
+  await queue.migrate();
+  const seen: string[] = [];
+  queue.define<string>("old", (payload) => void seen.push(payload));
+  const worker = queue.work({ pollInterval: 50, onError: () => {} });
+  cleanup.unshift(() => worker.stop({ timeout: 0 }));
+
+  await until("the job enqueued before the upgrade", () => seen.length === 1);
+  expect(seen).toEqual(["waiting"]);
+  const rows = await until("the finished job to be removed", async () => {
+    const all = [...(await sql.unsafe(`select * from "${schema}".jobs`))];
+    return all.length === 1 ? all : undefined;
+  });
+  expect(rows).toMatchObject([
+    { payload: "failed", state: "failed", attempts: 5, last_error: "it broke" },
+  ]);
 });
 
 test("rejects a schema name that is not a plain identifier", () => {

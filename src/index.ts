@@ -8,6 +8,8 @@ export type JobOptions = {
    * the first). Default: 15 s, 1 min, 4 min, 16 min… capped at 1 h, with ±25% jitter.
    */
   backoff?: (attempt: number) => number;
+  /** The priority of jobs enqueued without one. Default 0. */
+  priority?: number;
 };
 
 export type EnqueueOptions = {
@@ -15,6 +17,8 @@ export type EnqueueOptions = {
   tx?: SQL;
   /** Don't start before this moment. Default: as soon as a worker is free. */
   runAt?: Date;
+  /** An integer. Among the jobs that are due, the highest starts first; ties go to the oldest. */
+  priority?: number;
 };
 
 /** What a handler knows about the run it is part of. */
@@ -54,6 +58,7 @@ type Definition = {
   handler: (payload: any, job: Job) => unknown;
   maxAttempts: number;
   backoff: (attempt: number) => number;
+  priority: number;
 };
 
 // Applied in order by migrate(), each one once. A released migration is never edited:
@@ -73,6 +78,12 @@ const MIGRATIONS = [
    );
    create index jobs_pending on $schema.jobs (run_at, id) where state = 'pending';
    create index jobs_running on $schema.jobs (locked_until) where state = 'running';`,
+  // ponytail: a claim walks this index in order and steps over the jobs that are not due
+  // yet, so an idle worker's poll costs more the more jobs are scheduled: about 3 ms with
+  // 60,000 of them. If that ever matters, claim one priority at a time.
+  `alter table $schema.jobs add column priority int not null default 0;
+   drop index $schema.jobs_pending;
+   create index jobs_pending on $schema.jobs (priority desc, run_at, id) where state = 'pending';`,
 ];
 
 const defaultBackoff = (attempt: number) =>
@@ -147,10 +158,12 @@ export class Queue {
       throw new Error(`skip-locked: job "${name}" is already defined`);
     }
     const maxAttempts = options.maxAttempts ?? 5;
+    const usual = options.priority ?? 0;
     this.#definitions.set(name, {
       handler,
       maxAttempts,
       backoff: options.backoff ?? defaultBackoff,
+      priority: usual,
     });
 
     return {
@@ -158,14 +171,14 @@ export class Queue {
       /** Adds a job and resolves with its id. */
       enqueue: async (
         payload: T,
-        { tx = this.#sql, runAt }: EnqueueOptions = {},
+        { tx = this.#sql, runAt, priority = usual }: EnqueueOptions = {},
       ) => {
         // The notification is part of the same statement, so PostgreSQL delivers it when
         // the job becomes visible: at commit, and never after a rollback.
         const [row] = await tx`
           with job as (
-            insert into ${this.#jobs} (name, payload, max_attempts, run_at)
-            values (${name}, ${tx.json(payload ?? null)}, ${maxAttempts}, coalesce(${runAt ?? null}, now()))
+            insert into ${this.#jobs} (name, payload, max_attempts, run_at, priority)
+            values (${name}, ${tx.json(payload ?? null)}, ${maxAttempts}, coalesce(${runAt ?? null}, now()), ${priority})
             returning id, run_at
           )
           select id, case when run_at <= now() then pg_notify(${this.#schema}, ${name}) end
@@ -301,7 +314,7 @@ export class Queue {
               next as materialized (
                 select id from ${jobs}
                 where state = 'pending' and run_at <= now() and name = any(${[...definitions.keys()]})
-                order by run_at, id
+                order by priority desc, run_at, id
                 limit ${free}
                 for update skip locked
               )
