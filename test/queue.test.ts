@@ -281,6 +281,16 @@ test("a key holds at most one job of its kind, waiting or running", async () => 
   expect(new Set(sameMoment).size).toBe(1);
   expect((await rows()).filter((row) => row.key === "user-3")).toHaveLength(1);
 
+  // The second of two transactions waits for the first to commit, and then finds its job
+  let second: Promise<string> | undefined;
+  const committed = await sql.begin(async (tx) => {
+    const id = await sync.enqueue("in a transaction", { tx, key: "user-5" });
+    second = processes[0]!.enqueue("meanwhile", { key: "user-5" });
+    await sleep(200);
+    return id;
+  });
+  expect(await second).toBe(committed);
+
   // A transaction that rolls back does not keep the key
   const rolledBack = sql.begin(async (tx) => {
     await sync.enqueue("rolled back", { tx, key: "user-4" });
@@ -297,7 +307,7 @@ test("a key holds at most one job of its kind, waiting or running", async () => 
   await until("the kept jobs to finish", async () => {
     return (await rows()).length === 0;
   });
-  expect(runs).toEqual(["first", "someone else", "raced"]);
+  expect(runs).toEqual(["first", "someone else", "raced", "in a transaction"]);
   // The job finished, so the key is free again
   expect(await sync.enqueue("later", { key: "user-1" })).not.toBe(first);
 });
